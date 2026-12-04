@@ -1,6 +1,6 @@
 # Step 11 — Attendance (Selfie Check-in / Check-out)
 
-The employee checks in with a selfie + GPS, which starts tracking; checks out (GPS only, no selfie by default), which stops it. Works offline. Admin sees a daily attendance page: present, late, absent, off day, auto check-out, worked hours, selfies and location, and can add a record by hand.
+The employee checks in with a selfie + GPS, which starts tracking; takes breaks that pause tracking; checks out (GPS only, no selfie by default), which stops it. Works offline. Admin sees a daily attendance page: present, late, absent, off day, auto check-out, worked hours, selfies and location, and can add a record by hand.
 
 **Prerequisites:** Steps 3–10. The `attendances` table exists (Step 3); this step adds columns.
 
@@ -17,7 +17,10 @@ Home: [ Check in ]
   │  saved on phone (works offline) ──► POST /attendance when online
   └─► tracking starts (TrackingService, Step 9)
 
-         … duty …   at duty end: notification "Duty time is over — check out"
+         … duty …   [ Start break ] → pick type (Lunch / Tea / Prayer / Personal / Other)
+                       GPS saved, tracking PAUSED · "Still on break?" every 30 min
+                    [ End break ] → GPS saved, tracking resumes
+                    at duty end: notification "Duty time is over — check out"
                     12 midnight IST, still checked in: day ends → automatic check-out, tracking stops
 
 Home: [ Check out ]  GPS (no selfie) ──► tracking stops
@@ -33,11 +36,17 @@ Home: [ Check out ]  GPS (no selfie) ──► tracking stops
 | Selfie retention | Files deleted after 180 days (record kept) | Privacy; same window as location points |
 | Late | Check-in later than `duty_start + 15 min` → "Late 32 min" (counted from `duty_start`) | Common grace rule |
 | Forgot check-out | Reminder at duty end. At **12 midnight Indian time** the day ends: server writes a check-out at 23:59:59 (`source = auto`), phone stops tracking. Admin sees **Auto check-out**, no worked hours (HR can add the real time) | Day always closes; a late-arriving real check-out (offline phone) still wins over the automatic one |
+| Breaks | Any number, **no time limit**. Type required (Lunch, Tea, Prayer, Personal, Other + note). **Tracking paused** during the break; one GPS point at start and at end. Count + total minutes stored per day | Privacy during personal time; admin still sees where a break started and ended |
+| Forgotten break | "Still on break? Tap to end break" every 30 min. Check-out or 12 midnight ends it automatically | Tracking is off during a break, so a forgotten break costs tracking data |
+| Worked hours | Check-in → check-out **minus all breaks** | Matches the paused tracking |
+| Early check-out | Check-out more than 15 min before duty end → "Early 40 min" | Pairs with Late |
+| Half day | Worked < 4 h (config `half_day_min`) → status **Half day** | Payroll |
+| Check-in reminder | Duty start + 10 min, not checked in, not an off day → notification "Not checked in yet" (once a day) | Fewer forgotten check-ins |
 | Re-check-in same day | Allowed (checked out by mistake). Day = first check-in → last check-out | Simple, matches how people use it |
 | Off days | Admin **Holiday calendar** (11.6): weekly offs (every Sunday, 2nd + 4th Saturday …), yearly holidays (26 Jan), one-time holidays (Diwali 2026), each with a reason. **No weekly off set → Sunday is off** | Company decides; no code change per year |
 | Absent | No check-in on a working day | Off days never count as absent |
 | Check-in on an off day | Allowed, flagged "Worked on off day" | Urgent work happens |
-| Visits | Allowed without check-in (Step 10 unchanged) | A visit has its own GPS + time |
+| Visits | Allowed without check-in (Step 10 unchanged). During a break: "End break and start visit?" | A visit has its own GPS + time; a visit is work, not a break |
 | Overnight shifts | Not supported (duty must start and end on the same date) | Not needed now |
 
 ---
@@ -60,6 +69,8 @@ return new class extends Migration
     public function up(): void
     {
         Schema::table('attendances', function (Blueprint $t) {
+            $t->string('type', 12)->change();                  // in | out | break_start | break_end
+            $t->string('break_type', 20)->nullable()->after('type');   // break_start: lunch | tea | prayer | personal | other
             $t->decimal('lat', 10, 7)->nullable()->change();   // admin-entered records have no location
             $t->decimal('lng', 10, 7)->nullable()->change();
             $t->boolean('is_mock')->default(false)->after('accuracy');
@@ -76,7 +87,7 @@ return new class extends Migration
     {
         Schema::table('attendances', function (Blueprint $t) {
             $t->dropConstrainedForeignId('created_by_user_id');
-            $t->dropColumn(['is_mock', 'location_at', 'clock_suspect', 'distance_from_office_m', 'source', 'note']);
+            $t->dropColumn(['break_type', 'is_mock', 'location_at', 'clock_suspect', 'distance_from_office_m', 'source', 'note']);
         });
     }
 };
@@ -138,8 +149,20 @@ return [
 
     'selfie_on_checkout' => false,  // decided: check-out with GPS only
 
-    // Report only
+    'break_types' => [
+        'lunch' => 'Lunch',
+        'tea' => 'Tea',
+        'prayer' => 'Prayer',
+        'personal' => 'Personal',
+        'other' => 'Other',          // note required on the phone
+    ],
+    'break_reminder_min' => 30,      // "Still on break?" every N minutes (no break limit)
+    'checkin_reminder_min' => 10,    // "Not checked in yet" at duty start + N minutes
+
+    // Report only (admin Daily page)
     'late_grace_min' => 15,
+    'early_checkout_grace_min' => 15,
+    'half_day_min' => 240,           // worked less than this → Half day
     'selfie_retention_days' => 180,
 ];
 ```
@@ -157,7 +180,9 @@ Add to `AuthController::profile()` (Step 4):
 
 ```php
 // use Illuminate\Support\Arr;
-'attendance' => Arr::only(config('attendance'), ['office', 'office_required', 'selfie_on_checkout'])
+'attendance' => Arr::only(config('attendance'), [
+        'office', 'office_required', 'selfie_on_checkout', 'break_types', 'break_reminder_min', 'checkin_reminder_min',
+    ])
     + ['timezone' => config('app.display_timezone')],   // the day ends at 12 midnight in this zone
 'attendance_today' => $employee->attendanceToday(),
 ```
@@ -167,20 +192,26 @@ Add to `AuthController::profile()` (Step 4):
 ```php
 // use App\Models\Holiday; use App\Tracking\WorkCalendar;
 
-/** Used after login on a new phone / reinstall to restore "checked in" (11.10); off_reason for the Home card. */
+/**
+ * Restores "checked in" / "on break" after login on a new phone or reinstall (11.10);
+ * off_reason + date for the Home card and the check-in reminder.
+ */
 public function attendanceToday(): array
 {
-    $last = $this->attendances()
-        ->where('at', '>=', now(config('app.display_timezone'))->startOfDay()->utc())
-        ->latest('at')
-        ->first(['type', 'at']);
+    $now = now(config('app.display_timezone'));
+    $today = $this->attendances()->where('at', '>=', $now->copy()->startOfDay()->utc());
 
-    $in = $last?->type === 'in';
+    $last = (clone $today)->latest('at')->latest('id')->first(['type', 'at', 'break_type']);
+    $checkedIn = in_array($last?->type, ['in', 'break_start', 'break_end'], true);
+    $onBreak = $last?->type === 'break_start';
 
     return [
-        'checked_in' => $in,
-        'since' => $in ? $last->at->getTimestampMs() : null,
-        'off_reason' => WorkCalendar::offReason(now(config('app.display_timezone')), Holiday::all()), // "Diwali" or null
+        'date' => $now->toDateString(),
+        'checked_in' => $checkedIn,
+        'since' => $checkedIn ? (clone $today)->where('type', 'in')->latest('at')->first(['at'])?->at->getTimestampMs() : null,
+        'on_break_since' => $onBreak ? $last->at->getTimestampMs() : null,
+        'break_type' => $onBreak ? $last->break_type : null,
+        'off_reason' => WorkCalendar::offReason($now, Holiday::all()), // "Diwali" or null
     ];
 }
 ```
@@ -199,6 +230,8 @@ public function attendanceToday(): array
 {
   "uuid": "0b9f3c4e-8a7d-4f0e-9a51-0b1e2f3a4b5c",
   "type": "in",
+  "break_type": null,
+  "note": null,
   "at": 1764820320000,
   "lat": 22.5726, "lng": 88.3639, "accuracy": 9,
   "is_mock": false,
@@ -206,6 +239,8 @@ public function attendanceToday(): array
   "clock_suspect": false
 }
 ```
+
+`type`: `in` · `out` · `break_start` (needs `break_type`; `note` for "other") · `break_end`. Selfie only with `in`.
 
 `at` = server-anchored time from the phone (Step 9.7), like visits. Server sets `clock_suspect` too when `at` is in the future.
 
@@ -239,7 +274,9 @@ class AttendanceController extends Controller
 
         $data = Validator::make($payload + ['selfie' => $request->file('selfie')], [
             'uuid' => ['required', 'uuid', 'unique:attendances,uuid'],
-            'type' => ['required', 'in:in,out'],
+            'type' => ['required', 'in:in,out,break_start,break_end'],
+            'break_type' => ['required_if:type,break_start', 'nullable', Rule::in(array_keys(config('attendance.break_types')))],
+            'note' => ['nullable', 'string', 'max:255'],
             'at' => ['required', 'integer'],
             'lat' => ['required', 'numeric', 'between:-90,90'],
             'lng' => ['required', 'numeric', 'between:-180,180'],
@@ -248,7 +285,8 @@ class AttendanceController extends Controller
             'location_at' => ['nullable', 'integer'],
             'clock_suspect' => ['nullable', 'boolean'],
             'selfie' => [
-                Rule::requiredIf(($payload['type'] ?? null) === 'in' || config('attendance.selfie_on_checkout')),
+                Rule::requiredIf(($payload['type'] ?? null) === 'in'
+                    || (($payload['type'] ?? null) === 'out' && config('attendance.selfie_on_checkout'))),
                 'nullable', 'image', 'mimes:jpeg,png,webp', 'max:5120',
             ],
         ])->validate();
@@ -259,6 +297,8 @@ class AttendanceController extends Controller
         $attendance = $employee->attendances()->create([
             'uuid' => $data['uuid'],
             'type' => $data['type'],
+            'break_type' => $data['type'] === 'break_start' ? $data['break_type'] : null,
+            'note' => $data['note'] ?? null,
             'at' => $ms($data['at']),
             'lat' => $data['lat'],
             'lng' => $data['lng'],
@@ -278,7 +318,7 @@ class AttendanceController extends Controller
         ]);
 
         if ($attendance->is_mock) {
-            $employee->raiseAlert('mock_location', 'Fake GPS at '.($attendance->type === 'in' ? 'check-in' : 'check-out'));
+            $employee->raiseAlert('mock_location', 'Fake GPS at '.str_replace('_', ' ', $attendance->type));
         }
 
         return response()->json(['id' => $attendance->id], 201);
@@ -313,31 +353,36 @@ use DateTimeZone;
 
 final class AttendanceDay
 {
+    /** Same-second ties (check-out during a break writes break_end + out together) */
+    private const ORDER = ['in' => 0, 'break_end' => 1, 'break_start' => 2, 'out' => 3];
+
     /**
      * One employee, one local date.
      *
-     * status: working | present | auto_checkout | absent | not_yet | off
+     * status: working | on_break | present | half_day | auto_checkout | absent | not_yet | off
      *
-     * @param  iterable<object>  $records  objects with ->type ('in'|'out'), ->at (DateTimeInterface), ->source ('app'|'admin'|'auto')
-     * @param  array{late_grace_min:int}  $cfg
+     * @param  iterable<object>  $records  objects with ->type, ->at (DateTimeInterface), ->source ('app'|'admin'|'auto'), ->break_type
+     * @param  array{late_grace_min:int, early_checkout_grace_min:int, half_day_min:int}  $cfg
      * @param  ?string  $offReason  WorkCalendar::offReason() for $date; null = working day
      */
     public static function summarize(
-        string $dutyStart, iterable $records, string $date, string $tz,
+        string $dutyStart, string $dutyEnd, iterable $records, string $date, string $tz,
         DateTimeInterface $now, array $cfg, ?string $offReason = null,
     ): array {
         $zone = new DateTimeZone($tz);
         $at = fn (string $time) => new DateTimeImmutable("$date $time", $zone);
         $local = fn (DateTimeInterface $t) => DateTimeImmutable::createFromInterface($t)->setTimezone($zone);
+        $dayEnd = $at('00:00')->modify('+1 day')->getTimestamp();   // 12 midnight
+        $isAuto = fn (object $r) => ($r->source ?? 'app') === 'auto';
 
         $list = [];
         foreach ($records as $r) {
             $list[] = $r;
         }
-        usort($list, fn ($a, $b) => $a->at->getTimestamp() <=> $b->at->getTimestamp());
+        usort($list, fn ($a, $b) => [$a->at->getTimestamp(), self::ORDER[$a->type]] <=> [$b->at->getTimestamp(), self::ORDER[$b->type]]);
 
-        // Real actions only: the midnight auto check-out (11.7) never beats a real check-out that arrived late
-        $real = array_values(array_filter($list, fn ($r) => ($r->source ?? 'app') !== 'auto'));
+        // Real actions only: the midnight auto records (11.7) never beat real ones that arrived late
+        $real = array_values(array_filter($list, fn ($r) => ! $isAuto($r)));
 
         $in = $out = null;
         foreach ($real as $r) {
@@ -355,6 +400,9 @@ final class AttendanceDay
             'out' => $out ? $local($out->at) : null,
             'worked_min' => null,
             'late_min' => null,
+            'early_min' => null,
+            'breaks' => [],                     // [type, start, end, min, ended: app|auto|open]
+            'break_min' => 0,
             'off_reason' => $offReason,
             'records' => $list,
         ];
@@ -374,13 +422,47 @@ final class AttendanceDay
             $result['late_min'] = $late;
         }
 
+        // Breaks: break_start … next break_end (or check-out). Still open → until now / midnight.
+        $addBreak = function (object $from, ?object $to) use (&$result, $local, $now, $dayEnd, $isAuto) {
+            $toTs = $to ? $to->at->getTimestamp() : min($now->getTimestamp(), $dayEnd);
+            $result['breaks'][] = [
+                'type' => $from->break_type ?? null,
+                'start' => $local($from->at),
+                'end' => $to ? $local($to->at) : null,
+                'min' => intdiv(max(0, $toTs - $from->at->getTimestamp()), 60),
+                'ended' => $to ? ($isAuto($to) ? 'auto' : 'app') : 'open',
+            ];
+        };
+        $open = null;
+        foreach ($list as $r) {
+            if ($r->type === 'break_start') {
+                $open ??= $r;
+            } elseif ($open && in_array($r->type, ['break_end', 'out'], true)) {
+                $addBreak($open, $r);
+                $open = null;
+            }
+        }
+        if ($open) {
+            $addBreak($open, null);
+        }
+        $result['break_min'] = array_sum(array_column($result['breaks'], 'min'));
+
         if ($out && end($real)->type === 'out') {
-            $result['status'] = 'present';
-            $result['worked_min'] = intdiv($out->at->getTimestamp() - $in->at->getTimestamp(), 60);
+            $worked = max(0, intdiv($out->at->getTimestamp() - $in->at->getTimestamp(), 60) - $result['break_min']);
+            $result['worked_min'] = $worked;
+            $result['status'] = $worked < $cfg['half_day_min'] ? 'half_day' : 'present';
+
+            $early = intdiv($at($dutyEnd)->getTimestamp() - $out->at->getTimestamp(), 60);
+            if ($early > $cfg['early_checkout_grace_min']) {
+                $result['early_min'] = $early;
+            }
         } else {
-            // Still checked in: working until 12 midnight, then the day is closed automatically
-            $midnight = $at('00:00')->modify('+1 day');
-            $result['status'] = $now->getTimestamp() < $midnight->getTimestamp() ? 'working' : 'auto_checkout';
+            // Still checked in: working / on break until 12 midnight, then the day is closed automatically
+            $result['status'] = match (true) {
+                $now->getTimestamp() >= $dayEnd => 'auto_checkout',
+                $open !== null => 'on_break',
+                default => 'working',
+            };
         }
 
         return $result;
@@ -846,18 +928,22 @@ Artisan::command('attendance:auto-checkout', function () {
 
     foreach (Employee::pluck('id') as $employeeId) {
         $last = Attendance::where('employee_id', $employeeId)->latest('at')->first();
-        if ($last?->type !== 'in' || $last->at->gte($todayStart)) {
+        if (! in_array($last?->type, ['in', 'break_start', 'break_end'], true) || $last->at->gte($todayStart)) {
             continue; // checked out, or checked in today (still working)
         }
 
-        Attendance::create([
+        $close = fn (string $type, string $note) => Attendance::create([
             'uuid' => (string) Str::uuid(),
             'employee_id' => $employeeId,
-            'type' => 'out',
+            'type' => $type,
             'at' => $last->at->copy()->tz($tz)->endOfDay()->startOfSecond()->utc(),
             'source' => 'auto',
-            'note' => 'No check-out by 12 midnight',
+            'note' => $note,
         ]);
+        if ($last->type === 'break_start') {
+            $close('break_end', 'Break not ended by 12 midnight');
+        }
+        $close('out', 'No check-out by 12 midnight');
         $count++;
     }
 
@@ -986,7 +1072,9 @@ class DailyAttendance extends Page implements HasTable
 
     private const STATUS = [
         'working' => ['Working', 'info'],
+        'on_break' => ['On break', 'info'],
         'present' => ['Present', 'success'],
+        'half_day' => ['Half day', 'warning'],
         'auto_checkout' => ['Auto check-out 12 AM', 'warning'],
         'absent' => ['Absent', 'danger'],
         'not_yet' => ['Not checked in', 'gray'],
@@ -1030,14 +1118,20 @@ class DailyAttendance extends Page implements HasTable
                 TextColumn::make('out')->label('Out')->state(fn (Employee $e) => $day($e)['out']?->format('H:i'))->placeholder('—'),
                 TextColumn::make('worked')->state(fn (Employee $e) => ($m = $day($e)['worked_min']) !== null
                     ? intdiv($m, 60).'h '.str_pad($m % 60, 2, '0', STR_PAD_LEFT).'m' : null)->placeholder('—'),
+                TextColumn::make('breaks')->state(fn (Employee $e) => ($n = count($day($e)['breaks']))
+                    ? "{$n} · {$day($e)['break_min']} min" : null)->placeholder('—'),
                 TextColumn::make('status')->badge()
                     ->state(fn (Employee $e) => $day($e)['status'] === 'off'
                         ? 'Off · '.$day($e)['off_reason'] : self::STATUS[$day($e)['status']][0])
                     ->color(fn (Employee $e) => self::STATUS[$day($e)['status']][1]),
-                TextColumn::make('late')->badge()->color('warning')
-                    ->state(fn (Employee $e) => ($m = $day($e)['late_min']) ? "Late {$m} min" : null),
+                TextColumn::make('timing')->label('')->badge()->color('warning')
+                    ->state(fn (Employee $e) => array_values(array_filter([
+                        ($m = $day($e)['late_min']) ? "Late {$m} min" : null,
+                        ($m = $day($e)['early_min']) ? "Early {$m} min" : null,
+                    ]))),
                 TextColumn::make('flags')->badge()->color('danger')->state(fn (Employee $e) => array_merge(
                     $day($e)['off_reason'] && $day($e)['in'] ? ['Worked on off day'] : [],
+                    collect($day($e)['breaks'])->contains('ended', 'auto') ? ['Break not ended'] : [],
                     $this->flags($day($e)['records']),
                 )),
             ])
@@ -1045,7 +1139,7 @@ class DailyAttendance extends Page implements HasTable
                 Action::make('details')
                     ->icon('heroicon-o-eye')
                     ->modalHeading(fn (Employee $e) => "{$e->name} · ".Carbon::parse($this->date)->format('j M'))
-                    ->modalContent(fn (Employee $e) => view('filament.attendance.details', ['records' => $day($e)['records']]))
+                    ->modalContent(fn (Employee $e) => view('filament.attendance.details', $day($e)))
                     ->modalSubmitAction(false)
                     ->modalCancelActionLabel('Close'),
 
@@ -1100,7 +1194,7 @@ class DailyAttendance extends Page implements HasTable
 
             return Employee::where('is_active', true)->get()->mapWithKeys(fn (Employee $e) => [
                 $e->id => AttendanceDay::summarize(
-                    $e->duty_start, $records->get($e->id, []),
+                    $e->duty_start, $e->duty_end, $records->get($e->id, []),
                     $this->date, $tz, now(), config('attendance'), $off,
                 ),
             ]);
@@ -1115,7 +1209,7 @@ class DailyAttendance extends Page implements HasTable
             $a->is_mock ? 'Fake GPS' : null,
             $a->clock_suspect ? 'Clock changed' : null,
             $office && $a->distance_from_office_m > $office['radius_m']
-                ? ($a->type === 'in' ? 'In' : 'Out').' '.round($a->distance_from_office_m / 1000, 1).' km from office' : null,
+                ? ucfirst(str_replace('_', ' ', $a->type)).' '.round($a->distance_from_office_m / 1000, 1).' km from office' : null,
             $a->location_at && $a->at->diffInMinutes($a->location_at, true) > 10 ? 'Old GPS fix' : null,
             $a->source === 'admin' ? 'Added by admin' : null,
         ]))->unique()->values()->all();
@@ -1141,6 +1235,12 @@ class DailyAttendance extends Page implements HasTable
 ```blade
 @php($tz = config('app.display_timezone'))
 <div class="space-y-4">
+    @if ($breaks)
+        <p class="text-sm font-semibold">
+            {{ count($breaks) }} {{ Str::plural('break', count($breaks)) }} · {{ $break_min }} min
+            (tracking paused; worked time excludes breaks)
+        </p>
+    @endif
     @forelse ($records as $a)
         <div class="flex gap-4 items-start">
             @if ($a->selfie_path)
@@ -1151,7 +1251,9 @@ class DailyAttendance extends Page implements HasTable
             @endif
             <div class="text-sm">
                 <div class="font-semibold">
-                    {{ $a->type === 'in' ? 'Check-in' : 'Check-out' }} · {{ $a->at->tz($tz)->format('H:i') }}
+                    {{ ['in' => 'Check-in', 'out' => 'Check-out', 'break_start' => 'Break start', 'break_end' => 'Break end'][$a->type] }}
+                    @if ($a->break_type) ({{ config('attendance.break_types')[$a->break_type] ?? $a->break_type }}) @endif
+                    · {{ $a->at->tz($tz)->format('H:i') }}
                     @if ($a->source === 'admin') · added by {{ $a->createdBy?->name ?? 'admin' }}
                     @elseif ($a->source === 'auto') · automatic (no check-out by 12 midnight) @endif
                 </div>
@@ -1180,7 +1282,9 @@ class DailyAttendance extends Page implements HasTable
 ->columns([
     TextColumn::make('at')->dateTime('j M Y, H:i', config('app.display_timezone'))->sortable(),
     TextColumn::make('employee.name')->searchable(),
-    TextColumn::make('type')->badge()->formatStateUsing(fn ($state) => $state === 'in' ? 'Check-in' : 'Check-out'),
+    TextColumn::make('type')->badge()->formatStateUsing(fn (string $state, Attendance $a) =>
+        ['in' => 'Check-in', 'out' => 'Check-out', 'break_start' => 'Break start', 'break_end' => 'Break end'][$state]
+        .($a->break_type ? ' · '.config('attendance.break_types')[$a->break_type] : '')),
     ImageColumn::make('selfie')->circular()
         ->state(fn (Attendance $a) => $a->selfie_path ? route('attendance.selfie', $a) : null),
     TextColumn::make('distance_from_office_m')->label('From office')->suffix(' m')->placeholder('—'),
@@ -1263,14 +1367,27 @@ data class AttendanceOptions(
     val office: Office? = null,
     val officeRequired: Boolean = false,
     val selfieOnCheckout: Boolean = false,
+    val breakTypes: Map<String, String> = mapOf(
+        "lunch" to "Lunch", "tea" to "Tea", "prayer" to "Prayer", "personal" to "Personal", "other" to "Other",
+    ),
+    val breakReminderMin: Int = 30,
+    val checkinReminderMin: Int = 10,
     val timezone: String = "Asia/Kolkata",   // company time zone: the day ends at 12 midnight here
 )
 
-@Serializable data class AttendanceToday(val checkedIn: Boolean = false, val since: Long? = null, val offReason: String? = null)
+@Serializable
+data class AttendanceToday(
+    val date: String? = null,            // server's local date, "2026-12-04" (stale if not today)
+    val checkedIn: Boolean = false,
+    val since: Long? = null,
+    val onBreakSince: Long? = null,
+    val breakType: String? = null,
+    val offReason: String? = null,
+)
 
 @Serializable
 data class AttendancePayload(
-    val uuid: String, val type: String, val at: Long,
+    val uuid: String, val type: String, val breakType: String?, val note: String?, val at: Long,
     val lat: Double, val lng: Double, val accuracy: Float,
     val isMock: Boolean, val locationAt: Long, val clockSuspect: Boolean,
 )
@@ -1303,7 +1420,7 @@ suspend fun submitAttendance(@Part("data") data: RequestBody, @Part selfie: Mult
 data class AttendanceEntity(
     @PrimaryKey val uuid: String,
     val employeeId: Long,
-    val type: String,            // in | out
+    val type: String,            // in | out | break_start | break_end
     val at: Long,
     val status: String,          // pending | rejected (uploaded rows are deleted)
     val payloadJson: String,     // AttendancePayload
@@ -1315,7 +1432,7 @@ data class AttendanceEntity(
 interface AttendanceDao {
     @Upsert suspend fun save(a: AttendanceEntity)
 
-    @Query("SELECT * FROM attendance WHERE employeeId = :employeeId AND status = 'pending' ORDER BY at LIMIT 1")
+    @Query("SELECT * FROM attendance WHERE employeeId = :employeeId AND status = 'pending' ORDER BY at, rowid LIMIT 1")
     suspend fun nextPending(employeeId: Long): AttendanceEntity?
 
     @Query("SELECT COUNT(*) FROM attendance WHERE status = 'pending'")
@@ -1339,6 +1456,8 @@ interface AttendanceDao {
 val CHECKED_IN_AT = longPreferencesKey("checked_in_at")
 val REMIND_AT = longPreferencesKey("remind_at")
 val TRACK_UNTIL = longPreferencesKey("track_until")
+val BREAK_SINCE = longPreferencesKey("break_since")
+val BREAK_TYPE = stringPreferencesKey("break_type")
 ```
 
 ```kotlin
@@ -1348,13 +1467,26 @@ val TRACK_UNTIL = longPreferencesKey("track_until")
     private set
 @Volatile var trackUntil: Long = Long.MAX_VALUE
     private set
+@Volatile var breakSince: Long? = null      // non-null = on break (tracking paused)
+    private set
 
 // in init { runBlocking { … } }:
 checkedInAt = p[K.CHECKED_IN_AT]
 remindAt = p[K.REMIND_AT] ?: Long.MAX_VALUE
 trackUntil = p[K.TRACK_UNTIL] ?: Long.MAX_VALUE
+breakSince = p[K.BREAK_SINCE]
 
 val checkedInFlow: Flow<Long?> = context.store.data.map { it[K.CHECKED_IN_AT] }
+val breakFlow: Flow<Pair<Long, String?>?> = context.store.data.map { p -> p[K.BREAK_SINCE]?.let { it to p[K.BREAK_TYPE] } }
+
+/** null = not on break. */
+suspend fun setBreak(since: Long?, type: String?) {
+    breakSince = since
+    context.store.edit {
+        if (since == null) { it.remove(K.BREAK_SINCE); it.remove(K.BREAK_TYPE) }
+        else { it[K.BREAK_SINCE] = since; type?.let { t -> it[K.BREAK_TYPE] = t } }
+    }
+}
 
 /** null = checked out. */
 suspend fun setCheckedIn(at: Long?, remindAt: Long = Long.MAX_VALUE, trackUntil: Long = Long.MAX_VALUE) {
@@ -1378,6 +1510,7 @@ In the login handler (Step 9.15), after `session.signIn(token, employee)`:
 employee.attendanceToday.since?.takeIf { employee.attendanceToday.checkedIn }?.let { since ->
     val (remindAt, until) = DutyWindow.compute(since, LocalTime.parse(employee.dutyEnd), ZoneId.of(employee.attendance.timezone))
     c.session.setCheckedIn(since, remindAt, until)   // shown as checked in; tracking off until "Resume tracking"
+    employee.attendanceToday.onBreakSince?.let { c.session.setBreak(it, employee.attendanceToday.breakType) }
 }
 ```
 
@@ -1441,15 +1574,15 @@ fun officeError(o: AttendanceOptions, fix: Fix): String? {
 fun isCheckedIn(session: Session, now: Long): Boolean = session.checkedInAt != null && now < session.trackUntil
 
 /**
- * Saves a check-in / check-out (offline OK) and starts / stops tracking.
+ * Saves a check-in / check-out / break start / break end (offline OK) and starts, pauses or stops tracking.
  * Returns an error message, or null on success.
  */
-suspend fun punch(context: Context, type: String, selfie: Uri?): String? {
+suspend fun punch(context: Context, type: String, selfie: Uri? = null, breakType: String? = null, note: String? = null): String? {
     val c = context.container
     val employeeId = c.session.employeeId ?: return "Not logged in."
     val profile = c.session.profile.first() ?: return "Not logged in."
 
-    val cap = capture(context, waitMs = 20_000)
+    val cap = capture(context, waitMs = if (type.startsWith("break")) 10_000 else 20_000)
     val fix = cap.fix ?: return "No location. Turn on location (GPS) and try again."
     if (type == "in") officeError(profile.attendance, fix)?.let { return it }
 
@@ -1462,21 +1595,41 @@ suspend fun punch(context: Context, type: String, selfie: Uri?): String? {
         out.name
     }
 
-    val payload = AttendancePayload(uuid, type, cap.now, fix.lat, fix.lng, fix.accuracy, fix.isMock, fix.time, cap.clockSuspect)
-    c.db.attendance().save(AttendanceEntity(
-        uuid = uuid, employeeId = employeeId, type = type, at = cap.now, status = "pending",
-        payloadJson = AppJson.encodeToString(AttendancePayload.serializer(), payload), selfieFile = file,
-    ))
+    suspend fun record(id: String, t: String, selfieFile: String?, bt: String?, n: String?) {
+        val payload = AttendancePayload(id, t, bt, n, cap.now, fix.lat, fix.lng, fix.accuracy, fix.isMock, fix.time, cap.clockSuspect)
+        c.db.attendance().save(AttendanceEntity(
+            uuid = id, employeeId = employeeId, type = t, at = cap.now, status = "pending",
+            payloadJson = AppJson.encodeToString(AttendancePayload.serializer(), payload), selfieFile = selfieFile,
+        ))
+    }
 
-    if (type == "in") {
-        val (remindAt, until) = DutyWindow.compute(cap.now, LocalTime.parse(profile.dutyEnd), ZoneId.of(profile.attendance.timezone))
-        c.session.setCheckedIn(cap.now, remindAt, until)
-        c.session.setOnDuty(true)
-        TrackingService.start(context)       // user tap → app in foreground → allowed (Step 9)
-    } else {
-        c.session.setCheckedIn(null)
-        c.session.setOnDuty(false)
-        TrackingService.stop(context)        // onDestroy flushes uploads
+    // Check-out during a break: close the break first (same time; server orders break_end before out)
+    if (type == "out" && c.session.breakSince != null) record(UUID.randomUUID().toString(), "break_end", null, null, null)
+    record(uuid, type, file, breakType, note?.trim()?.ifBlank { null })
+
+    when (type) {
+        "in" -> {
+            val (remindAt, until) = DutyWindow.compute(cap.now, LocalTime.parse(profile.dutyEnd), ZoneId.of(profile.attendance.timezone))
+            c.session.setCheckedIn(cap.now, remindAt, until)
+            c.session.setOnDuty(true)
+            TrackingService.start(context)       // user tap → app in foreground → allowed (Step 9)
+        }
+        "break_start" -> {
+            c.session.setBreak(cap.now, breakType)
+            c.session.setOnDuty(false)
+            TrackingService.stop(context)        // paused: no location points during the break
+        }
+        "break_end" -> {
+            c.session.setBreak(null, null)
+            c.session.setOnDuty(true)
+            TrackingService.start(context)       // user tap → allowed
+        }
+        "out" -> {
+            c.session.setBreak(null, null)
+            c.session.setCheckedIn(null)
+            c.session.setOnDuty(false)
+            TrackingService.stop(context)        // onDestroy flushes uploads
+        }
     }
     UploadWorker.enqueue(context)
     return null
@@ -1504,11 +1657,12 @@ suspend fun punch(context: Context, type: String, selfie: Uri?): String? {
 |---|---|---|
 | Not checked in (or check-in from an earlier day) | "Not checked in · Duty 09:00 – 19:00" | **Check in** (filled), New visit |
 | Off day (`attendanceToday.offReason`, from the last `/me`) | "Today is off · Diwali" (neutral); check-in still possible | **Check in** (tonal, not filled), New visit |
-| Checked in, tracking on | "Checked in 09:12 · Tracking on" | New visit (filled), **Check out** (tonal) |
+| Checked in, tracking on | "Checked in 09:12 · Tracking on" | New visit (filled), **Start break** (tonal), **Check out** (outlined) |
+| On break | "On break · Lunch · since 13:05 (42 min) · Tracking paused" (neutral) | **End break** (filled), Check out (outlined) |
 | Checked in, tracking off (reinstall, or the phone killed it) | "Checked in 09:12 · Tracking off" (warning) | **Resume tracking**, **Check out** |
 | Rejected record (rare) | Error banner: "Check-in at 09:12 was not accepted: {error}" + **Dismiss** | — |
 
-On app open: `checkedInAt != null && !isCheckedIn(session, timeKeeper.now())` → the day ended at midnight → `session.setCheckedIn(null)`, Home shows "Not checked in". The server already wrote the automatic check-out; the phone writes nothing.
+On app open: `checkedInAt != null && !isCheckedIn(session, timeKeeper.now())` → the day ended at midnight → `session.setBreak(null, null)` + `session.setCheckedIn(null)`, Home shows "Not checked in". The server already wrote the automatic check-out; the phone writes nothing.
 
 Button logic:
 
@@ -1526,7 +1680,7 @@ val selfieLauncher = rememberLauncherForActivityResult(TakeSelfie()) { ok ->
     }
 }
 
-fun startPunch(type: String) = scope.launch {
+fun startPunch(type: String, breakType: String? = null, note: String? = null) = scope.launch {
     val profile = c.session.profile.first() ?: return@launch
     busy = true                                                   // "Getting location…"
     val cap = capture(context, waitMs = 20_000)                   // check before the selfie, not after
@@ -1534,12 +1688,12 @@ fun startPunch(type: String) = scope.launch {
     val fix = cap.fix ?: return@launch snackbar.showSnackbar("No location. Turn on location (GPS) and try again.")
     if (type == "in") officeError(profile.attendance, fix)?.let { return@launch snackbar.showSnackbar(it) }
 
-    if (type == "in" || profile.attendance.selfieOnCheckout) {
+    if (type == "in" || (type == "out" && profile.attendance.selfieOnCheckout)) {
         punchType = type
         selfieLauncher.launch(Photos.cameraUri(context))
     } else {
         busy = true
-        punch(context, type, null)?.let { snackbar.showSnackbar(it) }
+        punch(context, type, null, breakType, note)?.let { snackbar.showSnackbar(it) }
         busy = false
     }
 }
@@ -1554,6 +1708,30 @@ scope.launch {
 `punch()` asks for the fix again; `setMaxUpdateAgeMillis(30_000)` in `capture()` returns the fix from a moment ago at once, unless the selfie took longer.
 
 Check-out asks for confirmation first: "Check out and stop tracking?" **Check out** / **Cancel**.
+
+### Breaks
+
+```
+┌──────────────────────────────┐
+│ Start break                  │  modal bottom sheet
+│ (Lunch) (Tea) (Prayer)       │  chips from attendance.breakTypes
+│ (Personal) (Other)           │
+│ Note  [________________]     │  shown + required for Other
+│ Tracking pauses until you    │
+│ end the break.               │
+│ ┏━━━━━━ Start break ━━━━━━┓  │
+└──────────────────────────────┘
+```
+
+| Action | Code |
+|---|---|
+| Start break | `startPunch("break_start", breakType, note)` → GPS point saved, tracking service stopped |
+| End break | `startPunch("break_end")` → GPS point saved, tracking service started (user tap → allowed) |
+| New visit while on break | Dialog "End break and start visit?" → `punch(context, "break_end")`, then `newVisit()` |
+| Check out while on break | `punch()` writes `break_end` + `out` together |
+| Break timer on Home | `breakFlow` → "since 13:05 (42 min)", recomposed every minute |
+
+No limit on number or length of breaks.
 
 ---
 
@@ -1603,6 +1781,113 @@ Notifications (both on `CHANNEL_DUTY`, open the app):
 |---|---|---|
 | `notifyCheckOutReminder()` (new, id 4) | Duty time is over | Check out in the app when you finish work. |
 | `notifyDutyEnded()` (changed text) | Day ended — checked out automatically | You didn't check out, so the day was closed at 12 midnight and tracking stopped. |
+
+### Reminders (check-in + break)
+
+The tracking service is stopped before check-in and during breaks, so a small periodic worker sends these reminders.
+
+`attendance/ReminderWorker.kt`:
+
+```kotlin
+package com.tracker.field.attendance
+
+import android.annotation.SuppressLint
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.edit
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.tracker.field.App
+import com.tracker.field.MainActivity
+import com.tracker.field.R
+import com.tracker.field.container
+import com.tracker.field.data.orNull
+import kotlinx.coroutines.flow.first
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+
+class ReminderWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+
+    override suspend fun doWork(): Result {
+        val c = applicationContext.container
+        if (c.session.token == null) return Result.success()
+        var profile = c.session.profile.first() ?: return Result.success()
+        val prefs = applicationContext.getSharedPreferences("reminders", Context.MODE_PRIVATE)
+        val now = c.timeKeeper.now()
+        val local = Instant.ofEpochMilli(now).atZone(ZoneId.of(profile.attendance.timezone))
+
+        // Day ended at 12 midnight: clear phone state (the server writes the automatic records)
+        if (c.session.checkedInAt != null && !isCheckedIn(c.session, now)) {
+            c.session.setBreak(null, null)
+            c.session.setCheckedIn(null)
+            return Result.success()
+        }
+
+        // "Still on break?" every breakReminderMin (first one breakReminderMin after the start)
+        c.session.breakSince?.let { since ->
+            val last = prefs.getLong("break_reminded_at", 0).coerceAtLeast(since)
+            if (now - last >= profile.attendance.breakReminderMin * 60_000L) {
+                notify(BREAK_ID, "Still on break?", "On break for ${(now - since) / 60_000} min. Tracking is paused. Tap to end the break.")
+                prefs.edit { putLong("break_reminded_at", now) }
+            }
+            return Result.success()
+        }
+
+        // "Not checked in yet": once a day, duty start + N min … duty end, not an off day
+        val today = local.toLocalDate().toString()
+        val from = LocalTime.parse(profile.dutyStart).plusMinutes(profile.attendance.checkinReminderMin.toLong())
+        if (c.session.checkedInAt == null && prefs.getString("checkin_reminded", null) != today &&
+            local.toLocalTime() in from..LocalTime.parse(profile.dutyEnd)
+        ) {
+            if (profile.attendanceToday.date != today) {   // refresh today's off-day info (offline → keep cached)
+                orNull { c.api.me().body() }?.employee?.let { c.session.saveProfile(it); profile = it }
+            }
+            val t = profile.attendanceToday
+            if (!(t.date == today && (t.offReason != null || t.checkedIn))) {
+                notify(CHECKIN_ID, "Not checked in yet", "Your duty started at ${profile.dutyStart.take(5)}. Open the app to check in.")
+            }
+            prefs.edit { putString("checkin_reminded", today) }
+        }
+        return Result.success()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun notify(id: Int, title: String, text: String) {
+        NotificationManagerCompat.from(applicationContext).notify(id,
+            NotificationCompat.Builder(applicationContext, App.CHANNEL_DUTY)
+                .setSmallIcon(R.drawable.ic_stat_tracking)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(true)
+                .setContentIntent(PendingIntent.getActivity(applicationContext, 0,
+                    Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+                .build())
+    }
+
+    companion object {
+        private const val CHECKIN_ID = 5
+        private const val BREAK_ID = 6
+
+        /** App.onCreate(), next to UploadWorker.schedulePeriodic(). No network needed. */
+        fun schedule(context: Context) {
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                "reminders", ExistingPeriodicWorkPolicy.KEEP,
+                PeriodicWorkRequestBuilder<ReminderWorker>(15, TimeUnit.MINUTES).build(),
+            )
+        }
+    }
+}
+```
+
+> `ponytail:` WorkManager's 15-min minimum means reminders arrive up to ~15 min late (break reminder at 30–45 min, check-in reminder at +10–25 min). Fine for nudges; switch to exact alarms only if someone needs minute precision.
 
 ### Home
 
@@ -1686,7 +1971,7 @@ Signing out while checked in = automatic check-out at 12 midnight. The confirm d
 
 ### Play disclosure (Step 9.14)
 
-Change "between Start duty and End duty" to "between check-in and check-out (at the latest 12 midnight)". Add a line: "A selfie is taken at check-in and shared with your employer."
+Change "between Start duty and End duty" to "between check-in and check-out (at the latest 12 midnight)". Add lines: "A selfie is taken at check-in and shared with your employer." · "Location is not collected during breaks, except one point when a break starts and ends."
 
 ---
 
@@ -1720,11 +2005,11 @@ use PHPUnit\Framework\TestCase;
 
 class AttendanceDayTest extends TestCase
 {
-    private const CFG = ['late_grace_min' => 15];
+    private const CFG = ['late_grace_min' => 15, 'early_checkout_grace_min' => 15, 'half_day_min' => 240];
 
-    private function r(string $type, string $local, string $source = 'app'): object
+    private function r(string $type, string $local, string $source = 'app', ?string $breakType = null): object
     {
-        return (object) ['type' => $type, 'source' => $source,
+        return (object) ['type' => $type, 'source' => $source, 'break_type' => $breakType,
             'at' => new DateTimeImmutable("2026-12-04 $local", new \DateTimeZone('Asia/Kolkata'))];
     }
 
@@ -1732,7 +2017,7 @@ class AttendanceDayTest extends TestCase
     {
         $tz = new \DateTimeZone('Asia/Kolkata');
 
-        return AttendanceDay::summarize('09:00:00', $records, $date, 'Asia/Kolkata', new DateTimeImmutable($now, $tz), self::CFG, $off);
+        return AttendanceDay::summarize('09:00:00', '19:00:00', $records, $date, 'Asia/Kolkata', new DateTimeImmutable($now, $tz), self::CFG, $off);
     }
 
     public function test_present_on_time(): void
@@ -1768,6 +2053,50 @@ class AttendanceDayTest extends TestCase
 
         $this->assertSame('present', $d['status']);
         $this->assertSame(570, $d['worked_min']);
+    }
+
+    public function test_breaks_are_counted_and_subtracted(): void
+    {
+        $d = $this->day([
+            $this->r('in', '09:00'),
+            $this->r('break_start', '13:00', breakType: 'lunch'), $this->r('break_end', '13:40'),
+            $this->r('break_start', '16:00', breakType: 'tea'), $this->r('break_end', '16:12'),
+            $this->r('out', '18:30'),
+        ]);
+
+        $this->assertSame(2, count($d['breaks']));
+        $this->assertSame(52, $d['break_min']);
+        $this->assertSame(518, $d['worked_min']);   // 570 − 52
+        $this->assertSame(30, $d['early_min']);     // left 18:30, duty ends 19:00
+        $this->assertSame('present', $d['status']);
+    }
+
+    public function test_on_break_and_break_closed_at_midnight(): void
+    {
+        $records = [$this->r('in', '09:00'), $this->r('break_start', '13:00', breakType: 'lunch')];
+
+        $now = $this->day($records, '2026-12-04 13:30');
+        $this->assertSame('on_break', $now['status']);
+        $this->assertSame(30, $now['break_min']);
+
+        $closed = $this->day([...$records, $this->r('break_end', '23:59:59', 'auto'), $this->r('out', '23:59:59', 'auto')]);
+        $this->assertSame('auto_checkout', $closed['status']);
+        $this->assertSame('auto', $closed['breaks'][0]['ended']);
+    }
+
+    public function test_checkout_during_break_same_second(): void
+    {
+        $d = $this->day([$this->r('in', '09:00'), $this->r('break_start', '17:00', breakType: 'tea'),
+            $this->r('out', '19:00'), $this->r('break_end', '19:00')]);   // same time, any order
+
+        $this->assertSame('present', $d['status']);
+        $this->assertSame(120, $d['break_min']);
+        $this->assertSame(480, $d['worked_min']);
+    }
+
+    public function test_half_day(): void
+    {
+        $this->assertSame('half_day', $this->day([$this->r('in', '09:00'), $this->r('out', '12:00')])['status']);
     }
 
     public function test_recheck_in_after_checkout_is_working(): void
@@ -1888,6 +2217,23 @@ class AttendanceApiTest extends TestCase
         $this->assertSame('2026-12-04 23:59:59', $out->at->tz('Asia/Kolkata')->format('Y-m-d H:i:s'));
     }
 
+    public function test_break_needs_a_type_and_midnight_closes_an_open_break(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-04 10:00', 'Asia/Kolkata'));
+        $this->send()->assertCreated();
+        $this->send(['type' => 'break_start'], selfie: false)
+            ->assertUnprocessable()->assertJsonValidationErrors('break_type');
+        $this->send(['type' => 'break_start', 'break_type' => 'lunch'], selfie: false)->assertCreated();
+
+        $this->getJson('http://'.config('app.api_domain').'/me')
+            ->assertJsonPath('employee.attendance_today.break_type', 'lunch');
+
+        $this->travelTo(Carbon::parse('2026-12-05 00:20', 'Asia/Kolkata'));
+        $this->artisan('attendance:auto-checkout')->assertSuccessful();
+
+        $this->assertSame(['break_end', 'out'], Attendance::where('source', 'auto')->orderBy('id')->pluck('type')->all());
+    }
+
     public function test_me_reports_checked_in_today(): void
     {
         $this->send()->assertCreated();
@@ -1914,6 +2260,12 @@ php artisan test --filter='AttendanceDayTest|AttendanceApiTest|WorkCalendarTest'
 | Don't check out | Reminder at duty end; at 12 midnight IST tracking stops + "Day ended" notification; admin shows "Auto check-out 12 AM" (record 23:59:59, source auto); next morning app shows "Not checked in" |
 | Check out offline at 18:30, reconnect next morning | Admin shows Present with Out 18:30 (real check-out wins over the automatic one) |
 | Reinstall while checked in, then Resume tracking | Tracking runs until 12 midnight |
+| Start break (Lunch), wait 35 min, end break | No location points during the break; tracking notification gone, back after End break; "Still on break?" after ~30–45 min; admin: "1 · 35 min", worked time reduced |
+| Check out during a break | Break closed at check-out time, status Present |
+| Forget to end a break | Reminders every ~30 min; at 12 midnight break + day closed; admin flag "Break not ended" |
+| New visit during a break | "End break and start visit?" |
+| Don't check in by 09:10 on a working day | "Not checked in yet" notification once (not on an off day) |
+| Check out 17:00 (duty to 19:00) after 3 h of work | "Early 120 min", status Half day |
 | Reinstall while checked in, log in | Home shows "Checked in 09:12 · Tracking stopped" + Resume |
 | Check-in 09:40 with duty 09:00 | "Late 40 min" badge |
 | No weekly off configured, open a Sunday on the Daily page | "Off · Weekly off (Sunday, default)", nobody absent |
@@ -1932,6 +2284,8 @@ php artisan test --filter='AttendanceDayTest|AttendanceApiTest|WorkCalendarTest'
 - [ ] Selfie route returns 403 without permission; selfie cleanup scheduled
 - [ ] App: Check in / Check out replace Start / End duty; office rule works when enabled
 - [ ] Reminder at duty end; automatic check-out + tracking stop at 12 midnight IST; Resume tracking
+- [ ] Breaks: type required, tracking paused, count + minutes on the Daily page, worked time excludes breaks, reminders, closed at check-out / midnight
+- [ ] Check-in reminder; Early check-out badge; Half day status
 - [ ] Offline check-in/out uploads in order; rejected records visible on Home
 - [ ] Sign out blocked while attendance is pending; Play disclosure text updated
 - [ ] `AttendanceDayTest`, `WorkCalendarTest`, `AttendanceApiTest`, `DutyWindowTest` pass
