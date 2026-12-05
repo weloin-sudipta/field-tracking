@@ -1,5 +1,7 @@
 # 1 — Design Philosophy
 
+**v1 note:** written for the archived native manager app. In v1 the map lives only on the admin PWA (Filament, Step 14); the employee app has no map. **Selective Glass** and custom **Material Motion** are **Not in v1**; Bento only where Filament stats widgets do it natively (and the Home tiles in the employee app).
+
 ## 1.1 The one-sentence brief
 
 > A manager opens the app to answer **"Where is my team, what are they doing, and is anything wrong?"** in under five seconds — so the map leads, numbers support it, and nothing decorative gets in the way.
@@ -30,8 +32,8 @@ The six styles are **layers with one job each**, not six competing looks:
 | **Material 3** | Component behaviour, states, navigation, accessibility, dynamic sizing | Managers already know Android. Familiar controls = zero learning. M3 Compose components come with TalkBack semantics, touch targets and state layers for free. |
 | **Bento Grid** | Small, unequal tiles that group related numbers | Tracking data is many small numbers of different importance (moving count > battery average). Unequal tile sizes encode importance without extra decoration. |
 | **Soft Minimalism** | Calm neutral surfaces, few colours, generous space, thin borders | Status colour (green / amber / grey / red) is the most important signal. It only works if nothing else on screen is colourful. |
-| **Selective Glass** | Translucent panels *only* where UI floats over the map | Keeps the map visible behind controls so the manager doesn't lose spatial context. Used anywhere else, it hurts readability. |
-| **Material Motion** | Short, purposeful transitions | A marker that *glides* to its new position tells the manager "this person moved". A marker that teleports looks like a glitch. |
+| **Selective Glass** *(Not in v1)* | Translucent panels *only* where UI floats over the map | Keeps the map visible behind controls so the manager doesn't lose spatial context. Used anywhere else, it hurts readability. |
+| **Material Motion** *(v1: Material defaults only)* | Short, purposeful transitions | A marker that *glides* to its new position tells the manager "this person moved". A marker that teleports looks like a glitch. |
 
 ---
 
@@ -47,6 +49,8 @@ The six styles are **layers with one job each**, not six competing looks:
 ---
 
 ## 1.4 How Bento supports the map (and where it doesn't belong)
+
+**v1:** admin = Filament `StatsOverviewWidget` only (native); no custom bento grid.
 
 Bento tiles **summarise what the map shows** — they never repeat it or compete with it.
 
@@ -74,7 +78,9 @@ Phone (sheet peek)                     Tablet (side pane)
 
 ---
 
-## 1.5 Where glass goes (and where it never goes)
+## 1.5 Where glass goes (and where it never goes) — Not in v1
+
+No glass anywhere in v1: admin uses Filament's solid panels, the app has no map to float over. Kept for reference.
 
 Glass exists for one reason: **a control sitting on the map should not fully hide the map**.
 
@@ -117,9 +123,9 @@ Minimal ≠ empty. Every screen still shows **timestamps, units and states** —
 
 | Tension | Decision |
 |---|---|
-| Glass blur vs. map frame rate | No real-time blur over the map; translucency only. Blur allowed only over Compose content on API 31+. |
+| *(Not in v1)* Glass blur vs. map frame rate | No real-time blur over the map; translucency only. Blur allowed only over Compose content on API 31+. |
 | Rich avatar markers vs. 100 employees | Marker bitmaps rendered once and cached; clustering below zoom 12; full avatars only at zoom ≥ 13. |
-| Smooth marker animation vs. battery | One interpolated animation per update (≤ 1 s), not continuous animation; no pulsing on unselected markers. |
+| *(Not in v1)* Smooth marker animation vs. battery | One interpolated animation per update (≤ 1 s), not continuous animation; no pulsing on unselected markers. |
 | Many metrics vs. clarity | Max **4 bento tiles visible** in the sheet peek; everything else one tap deeper. |
 | Pretty vs. honest | Timestamps and "last seen" always visible; stale positions styled as stale, never as live. |
 

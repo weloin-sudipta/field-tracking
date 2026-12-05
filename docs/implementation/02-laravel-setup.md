@@ -40,8 +40,10 @@ Create the local DB and user:
 ```bash
 sudo mysql -e "
 CREATE DATABASE tracker CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE tracker_testing CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER 'tracker'@'localhost' IDENTIFIED BY 'change-me';
 GRANT ALL PRIVILEGES ON tracker.* TO 'tracker'@'localhost';
+GRANT ALL PRIVILEGES ON tracker_testing.* TO 'tracker'@'localhost';
 FLUSH PRIVILEGES;"
 ```
 
@@ -71,6 +73,13 @@ Run migrations:
 
 ```bash
 php artisan migrate
+```
+
+Tests use `RefreshDatabase`, which wipes the DB, so point them at `tracker_testing` (same engine as production, like CI in 17 §17.9). In `phpunit.xml` `<php>`:
+
+```xml
+<env name="DB_CONNECTION" value="mariadb"/>
+<env name="DB_DATABASE" value="tracker_testing"/>
 ```
 
 ---
@@ -207,10 +216,11 @@ Open `http://admin.tracker.test:8000` in the browser and log in with the Filamen
 ## 2.9 Production notes (detailed in Step 17)
 
 - GitHub Actions deploys each `v*` tag to `~/tracker/releases/<tag>`; the live one is the symlink `~/tracker/current` (outside `public_html`).
-- Point **all three** domains' document root to `~/tracker/current/public`. If the root domain's docroot is locked to `public_html`, replace `public_html` with a symlink to `current/public`.
+- Point **all three** domains' document root to `~/tracker/current/public`. If the root domain's docroot is locked to `public_html`, ask the host before replacing it with a symlink to `current/public`; fallback: a real `public_html` with a 2-line `index.php` that requires `~/tracker/current/public/index.php` + Laravel's `.htaccess` (17.6 step 3).
 - Production `.env` is generated from GitHub repository Variables + Secrets on every deploy (`APP_ENV=production`, `APP_DEBUG=false`, real domains, fixed `APP_KEY`).
-- Cron (every minute): `cd ~/tracker/current && php artisan schedule:run >> /dev/null 2>&1`
-- Each deploy (automatic): backup → `migrate --force` → `optimize` → symlink switch → smoke test, auto switch-back on failure.
+- Cron (every minute): `cd ~/tracker/current && php artisan schedule:run >> /dev/null 2>&1` (use the full PHP 8.2+ path for `php`, 17.6 step 9). Other steps reference this line.
+- Skeleton deploy right after Step 4 (17 *When*), then one per finished step.
+- Each deploy (automatic): backup (only if migrations pending) → `migrate --force` → `optimize` → symlink switch → smoke test, auto switch-back on failure.
 
 ---
 

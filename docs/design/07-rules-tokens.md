@@ -7,9 +7,9 @@
 | D1 | **Prioritise the map** on location screens; keep the centre 60% clear by default | The map answers the core question; covering it defeats the screen |
 | D2 | **Show the age of every position** ("1 min ago") and the fetch time ("Updated 14:32") | Managers make decisions (calls, warnings) on this data; stale shown as live = wrong decisions |
 | D3 | Use **solid surfaces** for sheets, lists, tables, forms, details | Dense information needs maximum contrast and zero background noise |
-| D4 | Use **glass only for controls floating over the map** | Keeps spatial context without hurting readability |
+| D4 | *(Not in v1 — no glass)* Use **glass only for controls floating over the map** | Keeps spatial context without hurting readability |
 | D5 | Use the **4 dp spacing scale** and token radii only | Consistency is what makes minimal UI look designed rather than empty |
-| D6 | **Size encodes importance** in bento grids (widest tile = most important) | Readers scan the biggest number first |
+| D6 | *(v1: Filament stats widgets only)* **Size encodes importance** in bento grids (widest tile = most important) | Readers scan the biggest number first |
 | D7 | Pair every status colour with **icon + text** | Colour-blind users, sunlight glare, grayscale screenshots |
 | D8 | Sort lists by **"needs attention" first** | Managers open the app to find problems |
 | D9 | Follow **native Android conventions**: system back, nav bar/rail, M3 sheets, snackbars, edge-to-edge | Zero learning curve, predictable behaviour |
@@ -23,7 +23,7 @@
 |---|---|---|
 | X1 | Don't use glass everywhere (lists, sheets, dialogs, tables) | Transparency lowers contrast and looks noisy over complex backgrounds |
 | X2 | Don't put more than **3 floating elements** over the map besides the sheet (search, chips, control column) | Each overlay hides map area; clutter hides markers |
-| X3 | Don't use gradients (except the 1 dp glass highlight) | Gradients compete with status colours and age quickly |
+| X3 | Don't use gradients | Gradients compete with status colours and age quickly |
 | X4 | Don't mix corner radii within a component type | Inconsistent radii are the fastest way to look unfinished |
 | X5 | Don't make every metric equally prominent | Equal weight = no hierarchy = slow scanning |
 | X6 | Don't use status colours decoratively (green buttons, amber headers, grey "brand" text) | Dilutes their meaning on the map |
@@ -241,7 +241,7 @@ val TrackerDarkColors = darkColorScheme(
     scrim = Color(0xFF000000),
 )
 
-// ---------- Extended colours (status, identity, map, glass) ----------
+// ---------- Extended colours (status, identity; map + glass: Not in v1) ----------
 
 @Immutable
 data class StatusColors(val marker: Color, val glyph: Color, val text: Color, val container: Color)
@@ -361,9 +361,22 @@ object Motion {
 
 `Shapes`: `extraSmall = 4.dp`, `small = 8.dp`, `medium = 12.dp`, `large = 16.dp`, `extraLarge = 28.dp` (all `RoundedCornerShape`).
 
-### 3.3 CSS (web admin, if it adopts the system)
+### 3.3 Filament mapping (v1)
 
-Mirror the same names as custom properties (`--color-primary: #7C3AED;`, `--radius-lg: 16px;`, …) under `:root` and `@media (prefers-color-scheme: dark)`. dp → px, sp → rem (1 rem = 16 px).
+Admin PWA does **not** adopt the full token set. **No custom Vite theme, no CSS custom properties.** Set only, in the panel provider / `FilamentColor::register()`:
+
+| Filament | Token |
+|---|---|
+| `primary` | `Color::hex('#7C3AED')` (`primary`) |
+| `success` | Moving `#16A36A` |
+| `warning` | Stopped `#D99A32` |
+| `danger` | Alert `#DC2626` |
+| `gray` | Offline / off duty `#718096` |
+| `->font('Inter')` | Inter (Filament loads it; Manrope not used on web) |
+
+Status badges in tables use these same four colours (`->badge()->color(...)`). The live map page (Step 14) uses the status HEX values directly in its JS markers.
+
+**Compose app** uses the full token set via `Theme.kt` (§3.2) — minus glass and map tokens.
 
 ---
 
@@ -372,6 +385,6 @@ Mirror the same names as custom properties (`--color-primary: #7C3AED;`, `--radi
 | Rule | Level |
 |---|---|
 | New colour = new token with a measured contrast ratio and a written use; no ad-hoc HEX | MUST |
-| Change a token value in `tokens.json` first, then Kotlin/CSS | MUST |
+| Change a token value in `tokens.json` first, then Kotlin (and the Filament mapping §3.3 if it is one of those colours) | MUST |
 | Tokens are named by **role** (`textTertiary`), never by appearance (`grey500`) | MUST |
 | Remove unused tokens each release | SHOULD |

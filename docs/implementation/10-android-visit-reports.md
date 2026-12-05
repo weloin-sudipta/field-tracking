@@ -1,6 +1,6 @@
 # Step 10 — Android Visit Report Screens
 
-Build the employee's visit report in the app: a local copy of stores and products, a 3-step form (Store → Deal → Proof) with a review screen, camera photos stamped with time, GPS and store name, offline queue + upload, and the QR modal for the store review.
+Build the employee's visit report in the app: a local copy of stores and products, a 3-step form (Store → Deal → Proof) with a review screen, camera photos stamped with time, GPS and store name, offline queue + upload. (The store-review QR modal is deferred to Step 16.)
 
 **Prerequisites:** Step 8 API running locally (`/customers/sync`, `/products`, `/visits`); Step 9 app working (login, tracking, `UploadWorker`, `TimeKeeper`).
 
@@ -16,7 +16,6 @@ Server contract: Step 8.5 (payload), 8.3 (field rules), 8.9 + 8.9a (Android + of
 │   recent visits list          step 0 Store ─ 1 Deal ─ 2 Proof ─ 3 Review
 │   (Waiting / Uploaded /        │ every change → Room `visits` (draft)  │
 │    Needs fix)                  └ Submit → GPS + time → status pending  │
-│                                         → QR screen (offline OK)      │
 │                                                                       │
 │ Catalog                        Room                                   │
 │   GET /customers/sync ───────► stores   (nearby + search on phone)    │
@@ -25,9 +24,9 @@ Server contract: Step 8.5 (payload), 8.3 (field rules), 8.9 + 8.9a (Android + of
 │                                files/visits/{uuid}/*.jpg (photos)     │
 │                                                                       │
 │ UploadWorker (Step 9, extended)                                       │
-│   1. pending visits ─► POST /visits (multipart) ─► uploaded / needs fix│
-│   2. store sync if > 30 min                                           │
-│   3. location points (unchanged)                                      │
+│   1. location points (unchanged, always first)                        │
+│   2. pending visits ─► POST /visits (multipart) ─► uploaded / needs fix│
+│   3. store sync if > 30 min                                           │
 └───────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -39,9 +38,8 @@ Server contract: Step 8.5 (payload), 8.3 (field rules), 8.9 + 8.9a (Android + of
 | Camera | **System camera** (`ActivityResultContracts.TakePicture`) + stamp and compress in the app | No CameraX code or camera permission. Step 8.9 said CameraX; the system camera gives the same proof (stamp is added by the app) with ~150 fewer lines |
 | Gallery | Android photo picker (`PickVisualMedia`) | No storage permission |
 | Images | Coil 2 with disk cache, cache headers ignored | Product thumbnails work offline after first refresh |
-| QR | ZXing `core` (encoder only) | 1 small library, no camera |
 | New store offline | Saved in the visit **and** as a local store row with a negative id | Second visit before sync finds it (8.9a #3); server merges by phone |
-| Upload | Same `UploadWorker`, visits first | One worker, one network constraint, one 401 path |
+| Upload | Same `UploadWorker`, after points; each upload independent | One worker, one unique work name, one 401 path; a failing visit never blocks points |
 | Validation | Same rules as the server, pure Kotlin, unit-tested | Errors shown on the phone, offline, before submit; server 422 is the safety net |
 
 ---
@@ -63,14 +61,12 @@ Add to `gradle/libs.versions.toml` (known-good minimums; accept newer versions A
 [versions]
 # ...Step 9 versions...
 coil = "2.7.0"
-zxing = "3.5.3"
 exifinterface = "1.3.7"
 coroutinesPlayServices = "1.9.0"
 
 [libraries]
 # ...Step 9 libraries...
 coil-compose = { module = "io.coil-kt:coil-compose", version.ref = "coil" }
-zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 androidx-exifinterface = { module = "androidx.exifinterface:exifinterface", version.ref = "exifinterface" }
 coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutinesPlayServices" }
 androidx-compose-material-icons = { module = "androidx.compose.material:material-icons-core" }
@@ -80,7 +76,6 @@ androidx-compose-material-icons = { module = "androidx.compose.material:material
 
 ```kotlin
 implementation(libs.coil.compose)
-implementation(libs.zxing.core)
 implementation(libs.androidx.exifinterface)
 implementation(libs.coroutines.play.services)
 implementation(libs.androidx.compose.material.icons)   // version from the Compose BOM
@@ -169,7 +164,7 @@ data class ProductDto(
 )
 
 @Serializable data class ProductsResponse(val products: List<ProductDto>)
-@Serializable data class VisitResult(val id: Long, val reviewUrl: String)
+@Serializable data class VisitResult(val id: Long)
 ```
 
 In `Profile`, replace `val visitOptions: JsonObject? = null` with:
@@ -310,7 +305,7 @@ interface VisitDao {
 @Database(
     entities = [LocationPoint::class, StoreEntity::class, ProductEntity::class, VisitEntity::class],
     version = 1,
-    exportSchema = false,
+    exportSchema = true,   // → app/schemas (Step 9.2 room.schemaLocation); commit it
 )
 abstract class AppDb : RoomDatabase() {
     abstract fun points(): PointDao
@@ -320,7 +315,9 @@ abstract class AppDb : RoomDatabase() {
 }
 ```
 
-> **Schema version:** the app isn't released yet, so keep `version = 1` and uninstall the dev build once. After the first release, every schema change needs `version + 1` and a `Migration`. Never use `fallbackToDestructiveMigration()`: it would delete unsent points and visits.
+> **Schema version:** the app isn't released yet, so keep `version = 1` and uninstall the dev build once. After the first release, every schema change needs `version + 1` and a `Migration`. Never use `fallbackToDestructiveMigration()`: it would delete unsent points and visits. The exported schema JSON lets Room check those migrations.
+
+> **JSON columns** (`draftJson`, `products.json`, `contactsJson`): every field added to `VisitDraft` (and its nested classes), `ProductDto` or `ContactDto` gets a **default**, so rows saved by an older app version still decode. Decoding is wrapped: a visit that still can't be read becomes `needs_fix` (10.12), never a worker crash. Payload classes (`VisitPayload` …) are built fresh at upload and never decoded, so they stay default-free (defaults would drop fields from the JSON).
 
 ---
 
@@ -373,7 +370,7 @@ class Catalog(private val context: Context, private val api: Api, private val db
     }
 
     suspend fun products(): List<ProductDto> =
-        db.products().all().map { AppJson.decodeFromString(ProductDto.serializer(), it.json) }
+        db.products().all().mapNotNull { orNull { AppJson.decodeFromString(ProductDto.serializer(), it.json) } } // bad row → skipped, next refresh replaces it
 
     /** Stores within [radiusM] of a point, nearest first. Stores without a location only show up in search. */
     suspend fun nearby(lat: Double, lng: Double, radiusM: Double = 300.0): List<Pair<StoreEntity, Double>> {
@@ -428,14 +425,14 @@ class App : Application(), ImageLoaderFactory {
 | When | What |
 |---|---|
 | Login (after `session.signIn`) | `syncStores()` (full: `since` is empty) + `refreshProducts()` |
-| App open (`MainActivity`, logged in) | `api.me()` → `saveProfile` (Step 9) + `syncStores()` + `refreshProducts()` |
+| App open (`MainActivity`, logged in) | `api.me()` → `applyProfile` (Step 9) + `syncStores()` + `refreshProducts()` |
 | Pull-to-refresh on Home | Same as app open |
 | Every upload run, if `syncDue()` (> 30 min) | `syncStores()` |
 | After a visit with a new store uploads | `syncStores()` → local row replaced by the server store |
 
 ```kotlin
 suspend fun refreshAll(c: AppContainer) {
-    orNull { c.api.me().body() }?.let { c.session.saveProfile(it.employee) }
+    orNull { c.api.me().body() }?.let { c.applyProfile(it.employee) }   // Step 9.4: also consent + forced update
     c.catalog.syncStores()
     c.catalog.refreshProducts()
 }
@@ -481,7 +478,6 @@ data class Photo(val file: String, val source: String, val takenAt: Long?, val l
 @Serializable
 data class VisitDraft(
     val uuid: String,
-    val reviewToken: String,
     val step: Int = 0,                      // 0 store · 1 deal · 2 proof · 3 review
     // Step 1 — store
     val storeId: Long? = null,              // picked store (> 0 server, < 0 made on this phone)
@@ -578,7 +574,6 @@ fun VisitDraft.firstInvalidStep(maxPhotos: Int): Int? = (0..2).firstOrNull { err
 @Serializable
 data class VisitPayload(
     val uuid: String,
-    val reviewToken: String,
     val customerId: Long?,
     val customer: StorePayload?,
     val storeRemarks: String?,
@@ -621,7 +616,6 @@ fun VisitDraft.toPayload(): VisitPayload {
 
     return VisitPayload(
         uuid = uuid,
-        reviewToken = reviewToken,
         customerId = if (newStore == null) storeId else null,
         customer = newStore?.let {
             StorePayload(it.name.trim(), it.phone.trim(), it.email.n(), it.address.n(), it.city.n(),
@@ -677,7 +671,6 @@ suspend fun newVisit(context: Context): String {
     val c = context.container
     val d = VisitDraft(
         uuid = UUID.randomUUID().toString(),
-        reviewToken = UUID.randomUUID().toString().replace("-", ""),   // 32 lowercase hex → QR works offline
         startedAt = c.timeKeeper.now(),
         clockSuspect = c.timeKeeper.clockSuspect(),
     )
@@ -737,7 +730,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.location.Location
 import android.os.Build
-import android.os.SystemClock
 import com.google.android.gms.location.CurrentLocationRequest
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -750,7 +742,9 @@ data class Capture(val fix: Fix?, val now: Long, val clockSuspect: Boolean)
 
 /**
  * Best fix within [waitMs], else the last known fix with its real time (8.9a #6).
- * `now` = server-anchored time (Step 9.7); without an anchor, the GPS time of a fresh fix; last resort, phone clock.
+ * `now` = server-anchored time (Step 9.7), else the phone clock (then `clockSuspect` is true).
+ * Fix time: `Location.time` is the phone's wall clock, not GPS time → map `elapsedRealtimeNanos` onto the
+ * server anchor (`trustedAt`); `Location.time` only when there is no anchor since boot.
  */
 @SuppressLint("MissingPermission") // location permission is required before the app reaches Home (Step 9.14)
 suspend fun capture(context: Context, waitMs: Long): Capture {
@@ -765,14 +759,12 @@ suspend fun capture(context: Context, waitMs: Long): Capture {
         ?: orNull { fused.lastLocation.await() }
 
     val tk = context.container.timeKeeper
-    val gpsNow = loc?.let { l ->
-        val ageMs = (SystemClock.elapsedRealtimeNanos() - l.elapsedRealtimeNanos) / 1_000_000
-        if (ageMs < 60_000) l.time + ageMs else null
-    }
-
     return Capture(
-        fix = loc?.let { Fix(it.latitude, it.longitude, it.accuracy, it.time, it.mock()) },
-        now = tk.trustedNow() ?: gpsNow ?: System.currentTimeMillis(),
+        fix = loc?.let {
+            val time = tk.trustedAt(it.elapsedRealtimeNanos / 1_000_000) ?: it.time
+            Fix(it.latitude, it.longitude, it.accuracy, time, it.mock())
+        },
+        now = tk.now(),
         clockSuspect = tk.clockSuspect(),
     )
 }
@@ -819,6 +811,7 @@ import kotlin.math.roundToInt
 
 object Photos {
     private const val MAX_PX = 1600
+    private const val MAX_BYTES = 1000 * 1024  // server limit 1024 KB per photo (413 above it), small margin
 
     fun root(context: Context) = File(context.filesDir, "visits")
     fun dir(context: Context, uuid: String) = File(root(context), uuid).apply { mkdirs() }
@@ -828,7 +821,7 @@ object Photos {
     fun cameraUri(context: Context): Uri =
         FileProvider.getUriForFile(context, "${context.packageName}.files", cameraFile(context))
 
-    /** Decode → upright → ≤ 1600 px → stamp (camera only) → JPEG 80 % (~300 KB). Drops EXIF (incl. GPS). */
+    /** Decode → upright → ≤ 1600 px → stamp (camera only) → JPEG 80 % (~300 KB, always ≤ MAX_BYTES). Drops EXIF (incl. GPS). */
     suspend fun save(context: Context, source: Uri, out: File, stamp: List<String>?) = withContext(Dispatchers.IO) {
         val cr = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -848,7 +841,21 @@ object Photos {
         val bmp = if (upright.isMutable) upright else upright.copy(Bitmap.Config.ARGB_8888, true)
 
         stamp?.let { draw(bmp, it) }
-        FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+        var quality = 80
+        do {
+            FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, quality, it) }
+            quality -= 15
+        } while (out.length() > MAX_BYTES && quality >= 35)
+    }
+
+    /** Server said 413: re-encode an already stamped photo smaller (≤ 1200 px, JPEG 60 %). Temp file + rename = never half-written. */
+    suspend fun shrink(file: File) = withContext(Dispatchers.IO) {
+        val src = BitmapFactory.decodeFile(file.path) ?: return@withContext
+        val scale = min(1f, 1200f / max(src.width, src.height))
+        val bmp = Bitmap.createScaledBitmap(src, (src.width * scale).roundToInt(), (src.height * scale).roundToInt(), true)
+        val tmp = File(file.path + ".tmp")
+        FileOutputStream(tmp).use { bmp.compress(Bitmap.CompressFormat.JPEG, 60, it) }
+        tmp.renameTo(file)
     }
 
     fun stampLines(storeName: String, now: Long, fix: Fix?): List<String> = listOfNotNull(
@@ -887,11 +894,13 @@ In the screen:
 var storefrontShot by rememberSaveable { mutableStateOf(false) }
 
 val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-    val d = draft ?: return@rememberLauncherForActivityResult
     if (ok) scope.launch {
-        addPhoto(context, d, Photos.cameraUri(context), camera = true, storefront = storefrontShot)
-            ?.let { p -> update { it.copy(photos = it.photos + p) } }
-            ?: snackbar.showSnackbar("Could not read the photo. Try again.")
+        // After process death this result can arrive before `draft` is loaded → read it from Room by uuid
+        val d = draft ?: c.db.visits().get(uuid)?.let { orNull { it.draft() } } ?: return@launch
+        val p = addPhoto(context, d, Photos.cameraUri(context), camera = true, storefront = storefrontShot)
+        if (p == null) { snackbar.showSnackbar("Could not read the photo. Try again."); return@launch }
+        if (draft != null) update { it.copy(photos = it.photos + p) }
+        else c.db.visits().saveDraft(uuid, AppJson.encodeToString(VisitDraft.serializer(), d.copy(photos = d.photos + p)), d.storeName)
     }
 }
 val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -909,7 +918,7 @@ pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.
 
 Removing a photo: drop it from `photos` and delete its file.
 
-> **Low-memory phones:** Android may kill the app while the camera is open. The draft (step included) is already in Room, `openVisit` is `rememberSaveable`, and the camera always writes to the same file. After the app comes back, the launcher still gets its result and the photo is added.
+> **Low-memory phones:** Android may kill the app while the camera is open. The draft (step included) is already in Room, `openVisit` (the uuid) and `storefrontShot` are `rememberSaveable`, and the camera always writes to the same file. After the app comes back, the launcher still gets its result; if the draft isn't loaded yet, the callback reads it from Room by uuid and saves the photo there.
 
 ---
 
@@ -920,16 +929,16 @@ Removing a photo: drop it from `photos` and delete its file.
 ```kotlin
 setContent {
     TrackerTheme {
-        val loggedIn by session.loggedIn.collectAsState(initial = session.token != null)
-        val profile by session.profile.collectAsState(initial = null)
-        val permissionsOk = rememberPermissionsOk()
+        // ...Step 9.15 state (updateUrl, mustChange, loggedIn, profile, consentOk, permissionsOk)...
         var openVisit by rememberSaveable { mutableStateOf<String?>(null) }
 
         LaunchedEffect(loggedIn) { if (loggedIn) refreshAll(container) }   // 10.7
 
         when {
+            updateUrl != null -> UpdateRequiredScreen(updateUrl!!)
             !loggedIn -> LoginScreen()
-            profile?.mustChangePassword == true -> ChangePasswordScreen()
+            profile?.mustChangePassword == true || mustChange -> ChangePasswordScreen()
+            !consentOk -> ConsentScreen()
             !permissionsOk -> PermissionsScreen()
             openVisit != null -> VisitScreen(openVisit!!, onClose = { openVisit = null })
             else -> HomeScreen(onOpenVisit = { openVisit = it })
@@ -951,7 +960,7 @@ setContent {
 │                              │
 │ Today's visits               │
 │ Sharma Traders  14:05        │
-│ Order · ₹12,400   ◷ Waiting  │  tap → QR again (7 days)
+│ Order · ₹12,400   ◷ Waiting  │
 │ City Mart       12:40        │
 │ Follow-up         ✓ Uploaded │
 │ Gupta Stores    11:10        │
@@ -963,7 +972,7 @@ setContent {
 |---|---|
 | New visit | `visits().draft(employeeId)` exists → dialog "Resume visit to {store or 'new store'}?" **Resume** / **Discard** (confirm). Else `openVisit = newVisit(context)` |
 | List | `visits().recent(employeeId)`; status chip **Waiting** (`pending`), **Uploaded**, **Needs fix** (error colour) |
-| Tap row | Needs fix → `openVisit = uuid` · Waiting / Uploaded → QR screen if outcome ≠ closed and started < 7 days ago |
+| Tap row | Needs fix → `openVisit = uuid` (all fields editable, resent with the same `uuid`; times and GPS stay as first captured). If its draft can't be read (error says so) → dialog **Discard** (`discardVisit`). Waiting / Uploaded → nothing (QR deferred to Step 16) |
 | Pull-to-refresh | `refreshAll()` + `UploadWorker.enqueue()` |
 | Visits allowed off duty | Yes. The visit has its own GPS + time; tracking duty is separate |
 
@@ -1007,13 +1016,12 @@ fun VisitScreen(uuid: String, onClose: () -> Unit) {
     var serverError by remember { mutableStateOf<String?>(null) }
     var errors by remember { mutableStateOf(emptyMap<String, String>()) }
     var busy by remember { mutableStateOf(false) }
-    var submitted by remember { mutableStateOf<VisitDraft?>(null) }
     val update: ((VisitDraft) -> VisitDraft) -> Unit = { f -> draft = draft?.let(f) }
 
     LaunchedEffect(uuid) {
         val row = c.db.visits().get(uuid)
         if (row == null || row.status !in setOf(Status.DRAFT, Status.NEEDS_FIX)) return@LaunchedEffect onClose()
-        draft = row.draft()
+        draft = orNull { row.draft() } ?: return@LaunchedEffect onClose()   // unreadable: Home offers Discard
         serverError = row.error
         if (draft?.start == null) capture(context, 20_000).fix?.let { fix -> update { it.copy(start = fix) } }
     }
@@ -1025,10 +1033,6 @@ fun VisitScreen(uuid: String, onClose: () -> Unit) {
         c.db.visits().saveDraft(uuid, AppJson.encodeToString(VisitDraft.serializer(), d), d.storeName)
     }
 
-    submitted?.let { v ->
-        ReviewQrScreen(url = profile?.reviewBaseUrl.orEmpty() + v.reviewToken, storeName = v.storeName, onDone = onClose)
-        return
-    }
     val d = draft ?: return  // loading (a few ms)
 
     BackHandler { if (d.step > 0) update { it.copy(step = it.step - 1) } else onClose() }
@@ -1047,11 +1051,8 @@ fun VisitScreen(uuid: String, onClose: () -> Unit) {
         busy = true
         val saved = submitVisit(context, d)
         busy = false
-        when {
-            saved == null -> snackbar.showSnackbar("No location. Turn on location (GPS) and try again.")
-            saved.outcome == "closed" || profile?.reviewBaseUrl == null -> onClose()   // no QR for closed shops
-            else -> submitted = saved
-        }
+        if (saved == null) snackbar.showSnackbar("No location. Turn on location (GPS) and try again.")
+        else onClose()   // store-review QR after submit: deferred to Step 16
     }
 
     Scaffold(
@@ -1086,7 +1087,7 @@ fun VisitScreen(uuid: String, onClose: () -> Unit) {
 }
 ```
 
-The `takePicture` / `pickImage` launchers from 10.10 sit in this function before `submitted?.let`. Launchers must be registered on every composition, so keep them above any early `return`.
+The `takePicture` / `pickImage` launchers from 10.10 sit in this function before `val d = draft ?: return`. Launchers must be registered on every composition, so keep them above any early `return`.
 
 Every field shows `errors["…"]` as `supportingText` with `isError = true`. Keys match `VisitDraft.errors()`.
 
@@ -1249,49 +1250,7 @@ Read-only summary cards: **Store** (name, phone, new-store badge, remarks), **De
 
 ### QR screen
 
-Full screen instead of a dialog: easier to scan, and the screen can be set to full brightness.
-
-`ui/visit/ReviewQrScreen.kt`:
-
-```kotlin
-@Composable
-fun ReviewQrScreen(url: String, storeName: String, onDone: () -> Unit) {
-    val activity = LocalContext.current as Activity
-    val qr = remember(url) { qrBitmap(url).asImageBitmap() }
-
-    DisposableEffect(Unit) { // full brightness while shown
-        val window = activity.window
-        val old = window.attributes.screenBrightness
-        window.attributes = window.attributes.apply { screenBrightness = 1f }
-        onDispose { window.attributes = window.attributes.apply { screenBrightness = old } }
-    }
-    BackHandler(onBack = onDone)
-
-    Column(
-        Modifier.fillMaxSize().background(Color.White).systemBarsPadding().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text("Report saved", style = MaterialTheme.typography.titleMedium, color = Color(0xFF4B5563))
-        Text("Ask $storeName to scan", style = MaterialTheme.typography.headlineSmall, color = Color(0xFF111827), textAlign = TextAlign.Center)
-        Spacer(Modifier.height(24.dp))
-        Image(qr, contentDescription = "QR code for the store's review form", modifier = Modifier.size(280.dp))
-        Spacer(Modifier.height(16.dp))
-        Text("Opens a short review form on their phone. Works even if you are offline.",
-            color = Color(0xFF4B5563), textAlign = TextAlign.Center)
-        Spacer(Modifier.height(32.dp))
-        Button(onClick = onDone, modifier = Modifier.fillMaxWidth().height(48.dp)) { Text("Done") }
-    }
-}
-
-fun qrBitmap(text: String, size: Int = 720): Bitmap {
-    val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, mapOf(EncodeHintType.MARGIN to 1))
-    val px = IntArray(size * size) { if (m[it % size, it / size]) android.graphics.Color.BLACK else android.graphics.Color.WHITE }
-    return Bitmap.createBitmap(px, size, size, Bitmap.Config.ARGB_8888)
-}
-```
-
-The QR screen always has a white background, even in dark mode, because scanners need dark-on-light.
+**Deferred to Step 16.** The upload response is `{id}` only; no review token, QR modal or ZXing in v1. After **Submit report** the form closes back to Home.
 
 ---
 
@@ -1308,7 +1267,6 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.work.ListenableWorker
 import com.tracker.field.App
 import com.tracker.field.MainActivity
 import com.tracker.field.R
@@ -1327,15 +1285,22 @@ import retrofit2.Response
 import java.io.File
 import java.io.IOException
 
-/** Uploads this employee's pending visits, oldest first. null = done, carry on; else the worker result. */
-suspend fun uploadVisits(context: Context, employeeId: Long): ListenableWorker.Result? {
+/** Uploads this employee's pending visits, oldest first. true = try again later (network / 408 / 429 / 5xx). */
+suspend fun uploadVisits(context: Context, employeeId: Long): Boolean {
     val c = context.container
     val dao = c.db.visits()
     dao.pruneUploaded(System.currentTimeMillis() - 30L * 24 * 3600_000)
+    val shrunk = mutableSetOf<String>()   // uuids already re-compressed after a 413 in this run
 
     while (true) {
-        val visit = dao.nextPending(employeeId) ?: return null
-        val draft = visit.draft()
+        val visit = dao.nextPending(employeeId) ?: return false
+        // Stored JSON from an older app version / corrupt row: never let it stall the worker (10.6)
+        val draft = orNull { visit.draft() }
+        val payload = draft?.let { orNull { it.toPayload() } }
+        if (draft == null || payload == null) {
+            dao.save(visit.copy(status = Status.NEEDS_FIX, error = "This report could not be read. Discard it and enter it again."))
+            continue
+        }
         val files = draft.photos.map { File(Photos.dir(context, draft.uuid), it.file) }
 
         if (files.any { !it.exists() }) { // app data partly cleared: never uploadable as is
@@ -1343,7 +1308,7 @@ suspend fun uploadVisits(context: Context, employeeId: Long): ListenableWorker.R
             continue
         }
 
-        val data = AppJson.encodeToString(VisitPayload.serializer(), draft.toPayload())
+        val data = AppJson.encodeToString(VisitPayload.serializer(), payload)
             .toRequestBody("text/plain".toMediaType())
         val parts = files.map {
             MultipartBody.Part.createFormData("photo_files[]", it.name, it.asRequestBody("image/jpeg".toMediaType()))
@@ -1352,11 +1317,11 @@ suspend fun uploadVisits(context: Context, employeeId: Long): ListenableWorker.R
         val res = try {
             c.api.submitVisit(data, parts)
         } catch (e: IOException) {
-            return ListenableWorker.Result.retry()
+            return true
         }
 
         when {
-            res.isSuccessful -> { // 201 new, 200 already saved (same uuid)
+            res.isSuccessful -> { // 201 new, 200 already saved (same uuid) → both are success
                 dao.save(visit.copy(status = Status.UPLOADED, serverId = res.body()?.id, error = null,
                     updatedAt = System.currentTimeMillis()))
                 Photos.dir(context, draft.uuid).deleteRecursively()
@@ -1365,10 +1330,15 @@ suspend fun uploadVisits(context: Context, employeeId: Long): ListenableWorker.R
             res.code() == 401 -> {
                 c.session.clearToken()
                 TrackingService.stop(context)
-                return ListenableWorker.Result.success()
+                return false
             }
-            res.code() == 408 || res.code() == 429 || res.code() >= 500 -> return ListenableWorker.Result.retry()
-            else -> { // 422 / 413 …: never accepted as is → employee fixes it (8.9a #10, never deleted)
+            res.code() == 403 || res.code() == 426 -> return false // password change / app update first (Step 9.5); stays pending
+            res.code() == 413 && visit.uuid !in shrunk -> { // a photo > 1024 KB: re-compress once, same visit comes next
+                shrunk += visit.uuid
+                files.forEach { Photos.shrink(it) }
+            }
+            res.code() == 408 || res.code() == 429 || res.code() >= 500 -> return true
+            else -> { // 422, 413 after shrinking …: never accepted as is → employee fixes it (8.9a #10, never deleted)
                 dao.save(visit.copy(status = Status.NEEDS_FIX, error = errorText(res), updatedAt = System.currentTimeMillis()))
                 notifyNeedsFix(context, visit.storeName)
             }
@@ -1401,30 +1371,35 @@ private fun notifyNeedsFix(context: Context, storeName: String) {
 }
 ```
 
-`tracking/UploadWorker.kt` — move the Step 9 `while (true)` loop unchanged into `private suspend fun uploadPoints(c: AppContainer, employeeId: Long): Result`, then:
+`tracking/UploadWorker.kt` — Step 9 `doWork()` already runs `uploadPoints` first; add the visit upload and store sync after it (each independent, Step 9.12):
 
 ```kotlin
 override suspend fun doWork(): Result {
     val c = applicationContext.container
     val employeeId = c.session.employeeId ?: return Result.success()
-    if (c.session.token == null) return Result.success() // revoked: keep data for the same employee
+    var retry = false
 
-    uploadVisits(applicationContext, employeeId)?.let { return it } // reports first: few, important
-    if (c.catalog.syncDue()) c.catalog.syncStores()
-    return uploadPoints(c, employeeId)
+    if (c.session.token != null) retry = uploadPoints(c, employeeId) || retry              // Step 9: live map first
+    if (c.session.token != null) retry = uploadVisits(applicationContext, employeeId) || retry
+    if (c.session.token != null && c.catalog.syncDue()) c.catalog.syncStores()
+
+    return if (retry) Result.retry() else Result.success()
 }
 ```
 
 | Response | Visit becomes | Photos on phone |
 |---|---|---|
-| 201 / 200 | Uploaded (kept 30 days for the list / QR) | Deleted |
-| 422, 413, other 4xx | Needs fix + notification; editable again, same `uuid` | Kept |
+| 201 / 200 (200 = same `uuid` already saved) | Uploaded (kept 30 days for the list) | Deleted |
+| 413 (a photo > 1024 KB) | Photos re-compressed (≤ 1200 px, JPEG 60 %), resent in the same run; 413 again → Needs fix | Kept (smaller) |
+| 422, other 4xx | Needs fix + notification; editable again, same `uuid` | Kept |
+| Unreadable draft / missing photo file | Needs fix (Discard from Home) | Kept |
 | 401 | Pending (token cleared, tracking stopped) | Kept |
-| No network, 408, 429, 5xx | Pending, WorkManager retries with backoff | Kept |
+| 403 `password_change_required`, 426 | Pending; app shows change password / Update required | Kept |
+| No network, 408, 429, 5xx | Pending, WorkManager retries (linear 60 s backoff) | Kept |
 
-Resending after "Needs fix" keeps the original `submittedAt` and GPS (10.8 `submitVisit`), so a report fixed at home is not flagged as far from the store.
+Resending after "Needs fix": the employee may edit every field; the original `startedAt`, `submittedAt` and GPS fixes stay (10.8 `submitVisit`), so a report fixed at home is not flagged as far from the store.
 
-> `ponytail:` submit enqueues with `KEEP`. If an upload run is already busy with location points, the new visit goes in the next run (≤ 3 min on duty, ≤ 15 min off duty). The QR doesn't wait for the upload, so this delay costs nothing.
+> `ponytail:` submit enqueues with `KEEP`. If an upload run is already busy with location points, it reaches the new visit after them in the same run; if it is already past visits, the next run picks it up (≤ 3 min on duty, ≤ 15 min off duty).
 
 ---
 
@@ -1444,7 +1419,7 @@ import org.junit.Test
 
 class VisitDraftTest {
     private fun order() = VisitDraft(
-        uuid = "u1", reviewToken = "t1", startedAt = 1_000,
+        uuid = "u1", startedAt = 1_000,
         storeId = 5, storeName = "City Mart",
         outcome = "order",
         lines = listOf(Line(4, "Widget", quantity = "10", deal = "10000", paid = "4000")),
@@ -1492,8 +1467,14 @@ class VisitDraftTest {
 
         val json = AppJson.encodeToString(VisitPayload.serializer(), p)
         assertTrue("\"follow_up_on\":\"2026-12-10\"" in json)
-        assertTrue("\"review_token\":\"t1\"" in json)
+        assertTrue("\"uuid\":\"u1\"" in json)
         assertFalse("customer_id" in json)
+    }
+
+    @Test fun oldDraftJsonWithoutNewerFieldsStillDecodes() {   // 10.6: new fields need defaults
+        val d = AppJson.decodeFromString(VisitDraft.serializer(), """{"uuid":"u1","started_at":1000,"some_removed_field":1}""")
+        assertEquals(0, d.step)
+        assertTrue(d.photos.isEmpty())
     }
 
     @Test fun closedPayloadHasNoRatingContactOrItems() {
@@ -1514,12 +1495,14 @@ class VisitDraftTest {
 | Test | Expected |
 |---|---|
 | Login | Stores and products appear (Room inspector: `stores`, `products`) |
-| Order visit to an existing store, online | `visits` row on server, 2 items, photo stamped (open it in admin), QR opens `/r/{token}` |
-| Same flow in airplane mode | Draft → Waiting; QR still shows and scans (store uses own internet); upload after network returns |
+| Order visit to an existing store, online | `visits` row on server, 2 items, photo stamped (open it in admin), each photo ≤ 1024 KB |
+| Same flow in airplane mode | Draft → Waiting; upload after network returns; points uploaded in the same run first |
 | New store offline, then a 2nd visit to it before sync | 2nd visit finds it in Nearby; server has **one** store with 2 visits |
 | Kill app mid-form (swipe away) | "Resume visit to …" on New visit, step and fields kept |
-| Low-memory camera: Developer options → "Don't keep activities" → take photo | Photo added after return |
-| Deactivate a product in admin, submit an order with it from cache | Needs fix + notification; remove line → resend → Uploaded, same `uuid` |
+| Low-memory camera: Developer options → "Don't keep activities" → take photo | Photo added after return (also when the app process was killed: `adb shell am kill` while the camera is open) |
+| Deactivate a product in admin, submit an order with it from cache | Accepted → Uploaded (inactive products / stores are accepted on upload) |
+| Server rejects a field (e.g. temporarily tighten a rule) → 422 | Needs fix + notification; edit any field → resend → Uploaded, same `uuid`, original times and GPS |
+| Server `upload_max_filesize` / photo limit lowered below the photo size → 413 | Photos re-compressed and resent in the same run; still too big → Needs fix |
 | Submit twice quickly / kill during upload | Server has one visit (`uuid` idempotency) |
 | Mock location app on | Visit `is_mock = true`, alert raised |
 | Phone clock set 1 h ahead, no network | Visit `clock_suspect = true` after upload |
@@ -1533,10 +1516,11 @@ class VisitDraftTest {
 | Item | Where |
 |---|---|
 | Store's last 3 visits card in Step 1 (`GET /customers/{id}`, online only) | Add when asked |
-| Assigned enquiries → visit (`enquiry_id`) | Enquiries step |
+| Assigned enquiries → visit (`enquiry_id`) | Step 16 (column added there) |
 | Admin editing a submitted visit | Admin (Step 8.2: view only for now) |
 | Visit pins on the employee's own map | Not planned (no map in the employee app) |
-| Release: Play Data safety form (photos, location, contacts of stores) | Release |
+| Store-review QR modal after submit (`review_token`, ZXing) | Step 16 |
+| Release: Play Data safety form (photos, location, contacts of stores) — only if ever published on Play (v1 is a sideloaded APK) | Release |
 
 ---
 
@@ -1545,9 +1529,10 @@ class VisitDraftTest {
 - [ ] Dependencies, FileProvider, Room entities added; dev build reinstalled
 - [ ] Store copy syncs at login and on changes; products cached with thumbnails
 - [ ] 3-step form + review: validation matches the server, auto-saves, resumes after app kill
-- [ ] Camera photos stamped (date, time, GPS, store), ≤ 1600 px; gallery photos labelled
-- [ ] Submit works offline; QR shown (not for Shop closed) and scannable
-- [ ] Upload: 201/200 → Uploaded, 422 → Needs fix (fix + resend works), 401 → login with data kept
+- [ ] Camera photos stamped (date, time from the server anchor, GPS, store), ≤ 1600 px and ≤ 1024 KB; gallery photos labelled; photo survives process death during the camera
+- [ ] Submit works offline; form closes to Home (no QR in v1)
+- [ ] Upload (after points): 201/200 → Uploaded, 413 → re-compress + resend, 422 → Needs fix (fix + resend works), 401 → login with data kept, 403/426 → stays pending
+- [ ] `exportSchema = true`; `app/schemas/` committed
 - [ ] New store offline + second visit → one store on the server
 - [ ] Sign out blocked while anything is unfinished; data cleared after sign out
 - [ ] `VisitDraftTest` passes; manual tests in 10.13 pass on a real phone

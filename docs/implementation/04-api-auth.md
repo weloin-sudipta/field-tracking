@@ -28,7 +28,10 @@ Authorization: Bearer 1|abc...      personal_access_tokens table
 | Token lifetime | **No expiry** | Background tracking must not stop mid-day because a token expired |
 | Revocation | Tokens deleted on logout, new login, password change, deactivation | Covers lost phones, ex-employees, shared accounts |
 | One device per employee | New login deletes previous tokens | Stops one person logging in on two phones (proxy tracking) |
-| Brute force | 5 login attempts / minute per phone + IP | Laravel rate limiter |
+| Brute force | 5 login attempts / minute per phone + IP, and 20 / minute per IP | Laravel rate limiter (second limit stops phone-number spraying from one IP) |
+| Phone format | Stored and matched as digits only, last 10 (`Employee::normalizePhone()`, Step 3) | `+91 98300 12345` and `9830012345` are the same login |
+| Old app versions | `X-App-Version` header < `tracker.min_app_version` → `426` | Force sideloaded APK updates (no Play Store auto-update) |
+| Privacy consent | App blocks tracking until `consent_version` = `privacy_version` | Employee accepts the notice in the app; notice also public at `/privacy` |
 | Tracking settings | Sent from server in `/login` and `/me` | Tune GPS interval/filters without releasing a new app version |
 | Error format | Always JSON on `api.` domain | App parses one format |
 
@@ -47,11 +50,19 @@ return [
     'interval_still_sec' => 60,
     'min_distance_m' => 10,
     'max_accuracy_m' => 30,      // drop points less accurate than this
+    'max_heartbeat_accuracy_m' => 100, // is_heartbeat points (still, often Wi-Fi/cell fix) keep the map "alive"
     'max_speed_kmh' => 150,      // drop GPS jumps faster than this
     'upload_every_min' => 3,
     'max_backlog_days' => 7,     // server drops points older than this (raise to 30 for remote areas)
     'stop_radius_m' => 75,
     'stop_min_minutes' => 5,
+
+    // Not tracking tuning, but kept here (one config file). Nothing secret: whole file is sent to the app.
+    'min_app_version' => (int) env('MIN_APP_VERSION', 0), // versionCode; 0 = off. Set to 1 at first release
+    'apk_url' => env('APK_URL'),                          // where the app downloads the update
+    'privacy_version' => env('PRIVACY_VERSION', '2026-12-05'),              // bump when /privacy text changes → app asks again
+    'retention_days' => 90,                               // raw locations (Step 3 prune)
+    'purge_after_months' => 12,                           // deactivated employee PII purge (Step 7)
 ];
 ```
 
@@ -76,9 +87,58 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
 
-RateLimiter::for('login', fn (Request $request) =>
-    Limit::perMinute(5)->by($request->input('phone').'|'.$request->ip())
-);
+RateLimiter::for('login', fn (Request $request) => [
+    Limit::perMinute(5)->by(\App\Models\Employee::normalizePhone($request->input('phone')).'|'.$request->ip()),
+    Limit::perMinute(20)->by($request->ip()),
+]);
+```
+
+### Middleware
+
+`app/Http/Middleware/EnsureAppVersion.php` (alias `api.app-version`, on every API route):
+
+```php
+public function handle(Request $request, Closure $next)
+{
+    $min = (int) config('tracker.min_app_version');
+
+    if ((int) $request->header('X-App-Version', 0) < $min) {
+        return response()->json([
+            'message' => 'Update required',
+            'min_version' => $min,
+            'apk_url' => config('tracker.apk_url'),
+        ], 426);
+    }
+
+    return $next($request);
+}
+```
+
+`app/Http/Middleware/EnsurePasswordChanged.php` (alias `api.password-changed`; column added in Step 7, `null` → passes until then):
+
+```php
+public function handle(Request $request, Closure $next)
+{
+    if ($request->user()?->must_change_password) {
+        return response()->json([
+            'message' => 'Password change required',
+            'code' => 'password_change_required',
+        ], 403);
+    }
+
+    return $next($request);
+}
+```
+
+`bootstrap/app.php`:
+
+```php
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->alias([
+        'api.app-version' => \App\Http\Middleware\EnsureAppVersion::class,
+        'api.password-changed' => \App\Http\Middleware\EnsurePasswordChanged::class,
+    ]);
+})
 ```
 
 ---
@@ -116,6 +176,7 @@ use App\Models\Employee;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class AuthController extends Controller
@@ -123,13 +184,13 @@ class AuthController extends Controller
     public function login(Request $request)
     {
         $data = $request->validate([
-            'phone' => ['required', 'string', 'max:15'],
+            'phone' => ['required', 'string', 'max:20'],   // raw input, normalized below
             'password' => ['required', 'string'],
             'device_name' => ['required', 'string', 'max:100'],
             'fcm_token' => ['nullable', 'string', 'max:255'],
         ]);
 
-        $employee = Employee::where('phone', $data['phone'])->first();
+        $employee = Employee::where('phone', Employee::normalizePhone($data['phone']))->first();
 
         if (! $employee || ! Hash::check($data['password'], $employee->password)) {
             throw ValidationException::withMessages(['phone' => 'Invalid phone or password.']);
@@ -163,6 +224,16 @@ class AuthController extends Controller
         return response()->noContent();
     }
 
+    public function consent(Request $request)
+    {
+        $data = $request->validate([
+            'version' => ['required', 'string', Rule::in([config('tracker.privacy_version')])],
+        ]);
+        $request->user()->update(['consent_version' => $data['version'], 'consented_at' => now()]);
+
+        return response()->noContent();
+    }
+
     public function fcmToken(Request $request)
     {
         $data = $request->validate(['fcm_token' => ['required', 'string', 'max:255']]);
@@ -176,6 +247,10 @@ class AuthController extends Controller
         return $employee->only(['id', 'name', 'phone', 'color', 'duty_start', 'duty_end']) + [
             'photo_url' => $employee->photo_path ? Storage::disk('public')->url($employee->photo_path) : null,
             'tracking' => config('tracker'),
+            'consent_version' => $employee->consent_version,
+            'privacy_version' => config('tracker.privacy_version'),
+            'min_app_version' => (int) config('tracker.min_app_version'),
+            'apk_url' => config('tracker.apk_url'),
         ];
     }
 }
@@ -193,18 +268,34 @@ class AuthController extends Controller
 use App\Http\Controllers\Api\AuthController;
 use Illuminate\Support\Facades\Route;
 
-Route::domain(config('app.api_domain'))->group(function () {
+Route::domain(config('app.api_domain'))->middleware('api.app-version')->group(function () {
     Route::get('/ping', fn () => ['ok' => true, 'time' => now()->toIso8601String()]);
 
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:login');
 
     Route::middleware('auth:sanctum')->group(function () {
+        // Allowed before the first password change (Step 7 adds PUT /password here)
         Route::get('/me', [AuthController::class, 'me']);
         Route::post('/logout', [AuthController::class, 'logout']);
-        Route::put('/fcm-token', [AuthController::class, 'fcmToken']);
+        Route::post('/consent', [AuthController::class, 'consent']);
+
+        // Everything else — later steps add their routes inside this group
+        Route::middleware('api.password-changed')->group(function () {
+            Route::put('/fcm-token', [AuthController::class, 'fcmToken']);
+        });
     });
 });
 ```
+
+### Privacy notice page (website)
+
+`routes/web.php` — inside the `web_domain` group (Step 2):
+
+```php
+Route::view('/privacy', 'privacy')->name('privacy');
+```
+
+`resources/views/privacy.blade.php`: plain HTML, no layout needed — what is collected (GPS location + battery during duty hours, check-in selfies, visit photos), why (attendance, distance, visit proof), who sees it (company staff with permission), retention (raw locations {{ config('tracker.retention_days') }} days; deactivated accounts purged after {{ config('tracker.purge_after_months') }} months), contact email, and `Version {{ config('tracker.privacy_version') }}`. Bump `privacy_version` whenever the text changes.
 
 ### Endpoint summary
 
@@ -213,9 +304,12 @@ Route::domain(config('app.api_domain'))->group(function () {
 | POST | `/login` | — | `phone`, `password`, `device_name`, `fcm_token?` | `200 {token, employee}` / `422` / `429` |
 | GET | `/me` | Bearer | — | `200 {employee}` / `401` |
 | POST | `/logout` | Bearer | — | `204` |
-| PUT | `/fcm-token` | Bearer | `fcm_token` | `204` |
+| POST | `/consent` | Bearer | `version` (= current `privacy_version`) | `204` / `422` |
+| PUT | `/fcm-token` | Bearer | `fcm_token` | `204` / `403 password_change_required` |
 
-App must send header `Accept: application/json` on every request (also forced by 4.3).
+`employee` (login and `/me`) includes `consent_version`, `privacy_version`, `min_app_version`, `apk_url` besides profile + `tracking`.
+
+App must send headers `Accept: application/json` (also forced by 4.3) and `X-App-Version: <versionCode>` on every request. Any endpoint can return `426 {message, min_version, apk_url}` → app shows the blocking "Update required" screen with a download button.
 
 ### App behavior on `401`
 
@@ -294,6 +388,52 @@ class ApiAuthTest extends TestCase
         $this->login()->assertUnprocessable();
     }
 
+    public function test_login_normalizes_phone(): void
+    {
+        $this->postJson($this->api('/login'), [
+            'phone' => '+91 90000-00001', 'password' => 'secret123', 'device_name' => 'test',
+        ])->assertOk();
+
+        $this->assertSame('9000000001', Employee::create(['name' => 'B', 'phone' => '+91 90000 00002', 'password' => 'x'])->phone);
+    }
+
+    public function test_login_ip_limit_across_phones(): void
+    {
+        for ($i = 0; $i < 20; $i++) {
+            $this->postJson($this->api('/login'), ['phone' => '91000000'.sprintf('%02d', $i), 'password' => 'x', 'device_name' => 't']);
+        }
+        $this->postJson($this->api('/login'), ['phone' => '9200000000', 'password' => 'x', 'device_name' => 't'])->assertStatus(429);
+    }
+
+    public function test_old_app_version_gets_426(): void
+    {
+        config(['tracker.min_app_version' => 5, 'tracker.apk_url' => 'https://example.test/app.apk']);
+
+        $this->getJson($this->api('/ping'), ['X-App-Version' => '4'])
+            ->assertStatus(426)
+            ->assertJson(['message' => 'Update required', 'min_version' => 5, 'apk_url' => 'https://example.test/app.apk']);
+        $this->getJson($this->api('/ping'), ['X-App-Version' => '5'])->assertOk();
+    }
+
+    public function test_me_returns_versions_and_consent_is_stored(): void
+    {
+        $token = $this->login()->assertJsonPath('employee.consent_version', null)->json('token');
+
+        $this->withToken($token)->postJson($this->api('/consent'), ['version' => 'old'])->assertUnprocessable();
+        $this->withToken($token)->postJson($this->api('/consent'), ['version' => config('tracker.privacy_version')])->assertNoContent();
+
+        $this->withToken($token)->getJson($this->api('/me'))
+            ->assertJsonPath('employee.consent_version', config('tracker.privacy_version'))
+            ->assertJsonPath('employee.privacy_version', config('tracker.privacy_version'))
+            ->assertJsonStructure(['employee' => ['min_app_version', 'apk_url']]);
+        $this->assertNotNull(Employee::first()->consented_at);
+    }
+
+    public function test_privacy_page(): void
+    {
+        $this->get('http://'.config('app.web_domain').'/privacy')->assertOk()->assertSee(config('tracker.privacy_version'));
+    }
+
     public function test_api_routes_only_on_api_domain(): void
     {
         $this->postJson('http://'.config('app.web_domain').'/login')->assertNotFound();
@@ -317,7 +457,7 @@ API=http://api.tracker.test:8000
 TOKEN=$(curl -s -X POST $API/login -H 'Accept: application/json' \
   -d phone=9000000000 -d password=password -d device_name=curl | php -r 'echo json_decode(stream_get_contents(STDIN))->token;')
 
-curl -s $API/me -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json'
+curl -s $API/me -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json' -H 'X-App-Version: 1'
 curl -s -X POST $API/logout -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json' -i | head -1   # 204
 ```
 
@@ -335,7 +475,8 @@ curl -s -X POST $API/logout -H "Authorization: Bearer $TOKEN" -H 'Accept: applic
 
 - [ ] `config/tracker.php` created
 - [ ] JSON errors on `api.` domain
-- [ ] Login rate limit active (6th attempt in a minute → `429`)
+- [ ] Login rate limit active (6th attempt in a minute → `429`; 21st from one IP → `429`)
+- [ ] `api.app-version` (426) and `api.password-changed` (403) middleware registered; `/consent` + `/privacy` work
 - [ ] Tokens revoked on logout / new login / password change / deactivation
 - [ ] `php artisan test --filter=ApiAuthTest` passes
 - [ ] curl flow works

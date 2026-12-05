@@ -1,5 +1,7 @@
 # 2 — Foundations: Colour, Typography, Layout, Elevation, Glass
 
+**v1 scope:** admin PWA uses only §2–3 colours, status colours and §6 typography (via Filament config, 07 §3.3). Employee app uses all tokens except glass. Map items (§4) apply to the admin live map only.
+
 Contrast ratios are WCAG 2.x, measured. Targets: **4.5:1** body text, **3:1** large text (≥ 18.5 sp bold / 24 sp regular), icons, borders and other non-text UI.
 
 ---
@@ -152,12 +154,12 @@ Assigned in order by employee ID (`id % 6`). Admin may override but **MUST** pic
 | `accuracyStroke` | `#7C3AED` @ 40% | `#C4B5FD` @ 45% | Accuracy circle border |
 | `geofenceFill` | `#2563EB` @ 8% | `#60A5FA` @ 10% | Customer / assigned area |
 | `geofenceStroke` | `#2563EB` @ 50%, 1.5 dp dashed | `#60A5FA` @ 50% | |
-| `clusterFill` | `#111827` | `#F3F4F6` | Cluster bubble (neutral, so it is not mistaken for a status) |
+| `clusterFill` *(Not in v1 — no clustering)* | `#111827` | `#F3F4F6` | Cluster bubble (neutral, so it is not mistaken for a status) |
 | `clusterText` | `#FFFFFF` | `#111827` | |
 
 ### 4.4 Map style
 
-Custom Google Maps JSON style, one per theme:
+Custom Google Maps style. **v1: light column only** (one style; dark map style Not in v1).
 
 | Feature | Light | Dark |
 |---|---|---|
@@ -279,7 +281,9 @@ Both are open-source (SIL OFL) and **bundled in `res/font`** as static TTFs (not
 
 ## 8. Layout
 
-### 8.1 Window size classes (Material adaptive)
+### 8.1 Window size classes (Material adaptive) — Not in v1
+
+v1 app is phone portrait single column (16 dp margins); admin layout is Filament's.
 
 | Class | Width | Devices | Navigation | Margins | Columns |
 |---|---|---|---|---|---|
@@ -298,7 +302,9 @@ Both are open-source (SIL OFL) and **bundled in `res/font`** as static TTFs (not
 | **Bottom sheet** | Contextual detail that must keep the map visible | Primary navigation, long forms |
 | **List-detail** (2-pane) | Medium/Expanded only: Team + details, Alerts + map | Compact (use navigation instead) |
 
-### 8.3 Bento grid spec
+### 8.3 Bento grid spec — Not in v1
+
+Admin: Filament stats widgets only (native). App Home: plain row of 04§8 tiles, no grid system.
 
 ```
 Compact (360–599 dp), 4-col grid, margin 16, gap 12
@@ -328,7 +334,7 @@ Compact (360–599 dp), 4-col grid, margin 16, gap 12
 
 **Importance → size:** most important metric = widest tile, top-left. Never more than **one** 2×2 tile per grid.
 
-### 8.4 Floating controls on map
+### 8.4 Floating controls on map — Not in v1 (archived manager app; admin map layout in 03-map / Step 14)
 
 ```
 ┌──────────────────────────────────────┐  ← status bar inset
@@ -359,7 +365,7 @@ Rules: controls hug **edges and corners only**; the **centre 60% of the map is n
 | `radiusXs` | 4 | Tooltip, inline code, tiny tags |
 | `radiusSm` | 8 | Chips, status badges, small thumbnails |
 | `radiusMd` | 12 | Text fields, list item selected background, snackbar |
-| `radiusLg` | 16 | **Cards, bento tiles, glass panels, map control buttons, FAB** |
+| `radiusLg` | 16 | **Cards, bento tiles, map control buttons, FAB** |
 | `radiusXl` | 28 | **Bottom sheet top corners, dialogs, search bar** |
 | `radiusFull` | 999 | Buttons (pill), avatars, markers, toggle pills |
 
@@ -368,7 +374,7 @@ Rules: controls hug **edges and corners only**; the **centre 60% of the map is n
 ### 8.6 Safe areas and insets
 
 - App is **edge-to-edge** (default on Android 15+, enable on older).
-- Map draws **behind** status and navigation bars.
+- *(Not in v1 — no app map)* Map draws **behind** status and navigation bars.
 - Floating controls are offset by `WindowInsets.safeDrawing` (status bar, display cutout, navigation bar) **plus** their margin.
 - Map `contentPadding` = top controls height + bottom sheet peek height, so the camera centre, "my location" and Google logo stay in the visible area.
 - Lists use `contentPadding` with `navigationBars` inset at the bottom so the last item can scroll above the gesture bar.
@@ -392,7 +398,9 @@ Dark theme: shadows are barely visible, so floating elements also get `surfaceCo
 
 ---
 
-## 10. Glass guidelines
+## 10. Glass guidelines — Not in v1
+
+No glass in v1 (admin = Filament solid panels; app has no map). §10.1–10.4 (recipe, blur API rules, max 4 glass) kept for reference only.
 
 ### 10.1 Where
 

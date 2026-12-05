@@ -56,10 +56,13 @@ php -m | grep -Ei 'bcmath|intl|gd|zip|pdo_mysql|mbstring'
 
 | Account | What to create | Cost | Needed in step |
 |---|---|---|---|
-| **Google Cloud** | Project, billing enabled, **Maps SDK for Android** key (restricted to app package + SHA-1), **Maps JavaScript API** key (restricted to `admin.` domain), vector **Map ID** | Free within caps | Tracking map / admin map |
-| **Firebase** | Project linked to the same Google Cloud project, Android app → `google-services.json`, service account JSON for server push | Free | Push notifications |
-| **Cloudflare** | Add domain (DNS + free SSL/CDN), **Turnstile** site + secret keys | Free | Website forms |
-| Google Play Console | Developer account | $25 one-time | Only at release (skip if APK is private) |
+| **Google Cloud** *(optional until a card exists)* | Project, billing enabled, **Maps JavaScript API** key (restricted to `admin.` domain), vector **Map ID**. No Android Maps key: the app has no map in v1 | Free within caps (card needed for billing) | Admin live map (Step 14); without it the map shows "Map not set up yet" |
+| Firebase *(optional)* | Only if Crashlytics is adopted: Android app → `google-services.json`. No FCM push in v1 | Free | — |
+| Cloudflare *(optional)* | Add domain (DNS + free SSL/CDN). Turnstile is not needed in v1 (Step 16) | Free | Deployment |
+| healthchecks.io, UptimeRobot | Free monitoring accounts (17 §17.2 #17–18) | Free, no card | Deployment |
+| Google Play Console | Not in v1: the APK is sideloaded (17 §17.8) | $25 one-time, card | Later |
+
+Full credentials list with how-to: 17 §17.2.
 
 Keep all keys out of Git (`.env` on server, `local.properties` / `secrets.properties` on Android).
 
@@ -76,11 +79,11 @@ Keep all keys out of Git (`.env` on server, `local.properties` / `secrets.proper
 | **Cron jobs** (every 1–5 min) | Stop detection, daily summary, Laravel scheduler | ☐ |
 | MySQL 8 / MariaDB 10.6+, create DB + user | Database | ☐ |
 | Free SSL (AutoSSL / Let's Encrypt) or Cloudflare | HTTPS required by Android + Maps | ☐ |
-| Disk space ≥ 10 GB | Location rows, photos, selfies | ☐ |
-| `upload_max_filesize` ≥ 10 MB | Photo / selfie uploads | ☐ |
-| Outbound email (SMTP) | Enquiry notifications | ☐ |
+| Disk space ≥ 10 GB, DB size quota ≥ 3 GB, inode quota ≥ 250k | Location rows, photos, selfies (17 §17.3) | ☐ |
+| PHP upload limits as in **17 §17.3 limits table** (`upload_max_filesize` 2M, `post_max_size` 16M, `max_file_uploads` 20) | Photo / selfie uploads | ☐ |
+| Outbound email (SMTP) | Critical alerts, password reset | ☐ |
 
-If SSH is not available: build locally (`composer install --no-dev`, `npm run build`) and upload via FTP/Git deploy in cPanel.
+SSH is required: GitHub Actions deploys over SSH (17 §17.6 *No SSH?*).
 
 ---
 
@@ -88,5 +91,5 @@ If SSH is not available: build locally (`composer install --no-dev`, `npm run bu
 
 - [ ] `bcmath` and `intl` installed, verify commands pass
 - [ ] Android Studio opens, SDK platform installed, real phone connects (`adb devices`)
-- [ ] Google Cloud project, Firebase project, Cloudflare account created
+- [ ] Optional accounts decided (Google Maps key needs a card; Firebase only for Crashlytics; Cloudflare optional)
 - [ ] Hosting checklist all ticked

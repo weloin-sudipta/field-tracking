@@ -81,17 +81,21 @@ return new class extends Migration
 
         Schema::table('employees', function (Blueprint $t) {
             $t->string('employee_code', 30)->nullable()->unique()->after('id');
-            $t->boolean('must_change_password')->default(true)->after('password');
+            // false: rows created outside the panel (seeder, tests) aren't locked out; CreateEmployee / reset set true
+            $t->boolean('must_change_password')->default(false)->after('password');
+            $t->dateTime('deactivated_at')->nullable(); // purge clock (7.10 tracker:purge-employee)
         });
     }
 
     public function down(): void
     {
         Schema::table('users', fn (Blueprint $t) => $t->dropColumn(['phone', 'is_active', 'must_change_password', 'last_login_at']));
-        Schema::table('employees', fn (Blueprint $t) => $t->dropColumn(['employee_code', 'must_change_password']));
+        Schema::table('employees', fn (Blueprint $t) => $t->dropColumn(['employee_code', 'must_change_password', 'deactivated_at']));
     }
 };
 ```
+
+`app/Models/Employee.php` casts: add `'must_change_password' => 'boolean'`, `'deactivated_at' => 'datetime'`.
 
 2FA columns: add the columns required by Filament's multi-factor authentication docs for the installed version (TOTP secret + recovery codes).
 
@@ -206,8 +210,12 @@ class ForcePasswordChange
 {
     public function handle(Request $request, Closure $next)
     {
+        // MFA setup routes must pass too: required 2FA sends a first-time user to setup first,
+        // then this middleware sends them to the profile page (no redirect loop).
+        // Check names with `php artisan route:list --name=multi-factor` for the installed Filament version.
         if ($request->user()?->must_change_password
-            && ! $request->routeIs('filament.admin.auth.profile', 'filament.admin.auth.logout', 'livewire.*')) {
+            && ! $request->routeIs('filament.admin.auth.profile', 'filament.admin.auth.logout',
+                'filament.admin.auth.multi-factor-authentication.*', 'livewire.*')) {
             return redirect()->route('filament.admin.auth.profile');
         }
 
@@ -328,11 +336,10 @@ class RoleSeeder extends Seeder
         'manager' => [
             'employee' => ['view', 'create', 'update'],
             'customer' => ['view'],
-            'enquiry' => ['view', 'update'],
             'attendance' => ['view'],
             'holiday' => ['view'],
             'visit' => ['view'],
-            'alert' => ['view', 'update'],
+            'alert' => ['view'],
             'dailysummary' => ['view'],
         ],
         'hr' => [
@@ -344,14 +351,12 @@ class RoleSeeder extends Seeder
         'sales_coordinator' => [
             'employee' => ['view'],
             'customer' => ['view', 'create', 'update', 'delete'],
-            'enquiry' => ['view', 'create', 'update', 'delete'],
             'visit' => ['view'],
             'product' => ['view'],
         ],
         'website_editor' => [
             'product' => ['view', 'create', 'update', 'delete'],
             'productcategory' => ['view', 'create', 'update', 'delete'],
-            'enquiry' => ['view'],
         ],
     ];
 
@@ -396,7 +401,6 @@ php artisan db:seed --class=RoleSeeder
 | Roles | all | — | — | — | — |
 | Field employees | all | view, create, edit | view, create, edit | view | — |
 | Customers | all | view | — | all | — |
-| Enquiries | all | view, edit (assign) | — | all | view |
 | Attendance | all | view | view, create, edit | — | — |
 | Holidays (Step 11) | all | view | all | — | — |
 | Visits (reports, deals, photos, store reviews) | all | view | — | view | — |
@@ -502,14 +506,105 @@ Action::make('resetPassword')
         'password' => $data['password'],
         'must_change_password' => true,       // employee changes it in the app
     ]))                                       // password change → tokens revoked (Step 4 hook) → app logs out
-    ->visible(fn () => auth()->user()->can('update', Employee::class)),
+    ->authorize(fn (Employee $record) => auth()->user()->can('update', $record)), // instance, not class
 
 Action::make('forceLogout')
     ->requiresConfirmation()
-    ->action(fn (Employee $record) => $record->tokens()->delete()),
+    ->action(fn (Employee $record) => $record->tokens()->delete())
+    ->authorize(fn (Employee $record) => auth()->user()->can('update', $record)),
 ```
 
+`->authorize()` hides the button **and** re-checks on submit (a hidden-only action can still be called via Livewire).
+
 No delete action for employees — deactivate instead (keeps tracking history).
+
+Deactivation timestamp — `app/Models/Employee.php` `booted()` (next to the Step 4 hook):
+
+```php
+static::saving(function (Employee $employee) {
+    if ($employee->isDirty('is_active')) {
+        $employee->deactivated_at = $employee->is_active ? null : now();
+    }
+});
+```
+
+### Purge deactivated employees — `tracker:purge-employee`
+
+`tracker.purge_after_months` (12, Step 4 config) after deactivation: anonymise the employee and delete their personal tracking data. Visits, deal lines and `daily_summaries` stay (sales/aggregate history), now under "Former employee #id".
+
+```bash
+php artisan make:command PurgeEmployee
+```
+
+`app/Console/Commands/PurgeEmployee.php`:
+
+```php
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Attendance;
+use App\Models\Employee;
+use App\Models\Location;
+use App\Models\Stop;
+use App\Models\VisitPhoto;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+class PurgeEmployee extends Command
+{
+    protected $signature = 'tracker:purge-employee';
+
+    protected $description = 'Anonymise employees deactivated more than tracker.purge_after_months ago';
+
+    public function handle(): void
+    {
+        $due = Employee::where('is_active', false)
+            ->where('deactivated_at', '<', now()->subMonths(config('tracker.purge_after_months')))
+            ->get();
+
+        foreach ($due as $e) {
+            $photos = VisitPhoto::whereIn('visit_id', $e->visits()->select('id'))->pluck('path');
+            $selfies = $e->attendances()->whereNotNull('selfie_path')->pluck('selfie_path');
+            $avatar = $e->photo_path;
+
+            DB::transaction(function () use ($e) {
+                Location::where('employee_id', $e->id)->delete();
+                Stop::where('employee_id', $e->id)->delete();
+                VisitPhoto::whereIn('visit_id', $e->visits()->select('id'))->delete();
+                Attendance::where('employee_id', $e->id)->update(['selfie_path' => null]);
+                $e->tokens()->delete();
+                $e->forceFill([
+                    'name' => "Former employee #{$e->id}",
+                    'phone' => (string) $e->id,          // unique, never a 10-digit login
+                    'email' => null, 'employee_code' => null, 'photo_path' => null, 'fcm_token' => null,
+                    'password' => Str::random(40),
+                    'last_lat' => null, 'last_lng' => null, 'last_bearing' => null, 'last_speed' => null,
+                    'last_battery' => null, 'last_seen_at' => null,
+                    'deactivated_at' => null,            // done → never picked again
+                ])->saveQuietly();
+            });
+
+            // Files after commit (a failed transaction keeps them). Storefront copies on customers stay.
+            Storage::disk('public')->delete($photos->diff(\App\Models\Customer::pluck('photo_path'))->all());
+            Storage::disk('local')->delete($selfies->all());
+            $avatar && Storage::disk('public')->delete($avatar);
+        }
+
+        $this->info("Purged {$due->count()} employees");
+    }
+}
+```
+
+`saveQuietly()` skips the `saving` hook, so `deactivated_at` stays `null` and the employee is never picked again.
+
+`routes/console.php`:
+
+```php
+Schedule::command('tracker:purge-employee')->daily()->withoutOverlapping(10);
+```
 
 ---
 
@@ -541,13 +636,15 @@ public function changePassword(Request $request)
 }
 ```
 
-Route (inside `auth:sanctum` group):
+Route (inside `auth:sanctum`, outside the `api.password-changed` group — see 04 §4.6):
 
 ```php
 Route::put('/password', [AuthController::class, 'changePassword']);
 ```
 
-App behaviour: if `must_change_password` is true after login → show Change Password screen before anything else (tracking does not start); on success replace the stored token.
+Place it next to `/me` — **outside** the `api.password-changed` group (Step 4), so it works while the flag is set. Every route inside that group answers `403 {"message":"Password change required","code":"password_change_required"}` until the password is changed.
+
+App behaviour: if `must_change_password` is true after login (or any call returns `403 password_change_required`) → show Change Password screen before anything else (tracking does not start); on success replace the stored token.
 
 ---
 
@@ -560,11 +657,20 @@ App behaviour: if `must_change_password` is true after login → show Change Pas
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\EmployeeResource\Pages\ListEmployees;
+use App\Models\Attendance;
+use App\Models\Customer;
 use App\Models\Employee;
+use App\Models\Location;
 use App\Models\User;
+use App\Models\Visit;
+use Database\Seeders\RoleSeeder;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
+use Livewire\Livewire;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -631,6 +737,87 @@ class StaffAccessTest extends TestCase
         $this->app['auth']->forgetGuards();
         $this->withToken($token)->getJson('http://'.config('app.api_domain').'/me')->assertUnauthorized();
     }
+
+    public function test_password_gate_blocks_api_until_changed(): void
+    {
+        $api = 'http://'.config('app.api_domain');
+        Sanctum::actingAs(Employee::create([
+            'name' => 'A', 'phone' => '9000000001', 'password' => 'temp1234', 'must_change_password' => true,
+        ]));
+
+        $this->putJson("$api/fcm-token", ['fcm_token' => 'x'])
+            ->assertForbidden()->assertJson(['code' => 'password_change_required']);
+        $this->getJson("$api/me")->assertOk()->assertJsonPath('employee.must_change_password', true);
+        $this->postJson("$api/consent", ['version' => config('tracker.privacy_version')])->assertNoContent();
+    }
+
+    public function test_first_login_staff_goes_through_mfa_setup_then_password_change(): void
+    {
+        $admin = 'http://'.config('app.admin_domain');
+        $user = $this->staff('manager', ['must_change_password' => true]);
+        $this->actingAs($user);
+
+        // 1. Required 2FA not set up → Filament sends to MFA setup; ForcePasswordChange must let it through
+        $setup = $this->get("$admin/")->assertRedirect()->headers->get('Location');
+        $this->assertStringNotContainsString('profile', $setup);
+        $this->get($setup)->assertOk();
+
+        // 2. 2FA set up (column/setup per installed Filament MFA docs) → forced to the profile page
+        $user->forceFill(['app_authentication_secret' => encrypt('JBSWY3DPEHPK3PXP')])->save();
+        $this->get("$admin/")->assertRedirect(route('filament.admin.auth.profile'));
+    }
+
+    public function test_employee_actions_check_the_record_policy(): void
+    {
+        $this->artisan('shield:generate', ['--all' => true, '--panel' => 'admin']); // per installed Shield version
+        $this->seed(RoleSeeder::class);
+        $employee = Employee::create(['name' => 'A', 'phone' => '9000000001', 'password' => 'x']);
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+
+        $this->actingAs($this->staff('sales_coordinator')); // employees: view only
+        Livewire::test(ListEmployees::class)
+            ->assertTableActionHidden('forceLogout', $employee)
+            ->assertTableActionHidden('resetPassword', $employee);
+
+        $this->actingAs($this->staff('hr'));                // employees: edit
+        Livewire::test(ListEmployees::class)->assertTableActionVisible('forceLogout', $employee);
+    }
+
+    public function test_purge_anonymises_old_deactivated_employee(): void
+    {
+        Storage::fake('public');
+        Storage::fake('local');
+        $e = Employee::create(['name' => 'Ravi', 'phone' => '9000000001', 'password' => 'x', 'email' => 'r@x.test']);
+        $recent = Employee::create(['name' => 'Asha', 'phone' => '9000000002', 'password' => 'x']);
+        $e->update(['is_active' => false]);
+        $recent->update(['is_active' => false]);
+        $e->forceFill(['deactivated_at' => now()->subMonths(13)])->saveQuietly();
+
+        Location::insert(['employee_id' => $e->id, 'lat' => 22.5, 'lng' => 88.3, 'accuracy' => 5,
+            'recorded_at' => now(), 'received_at' => now()]);
+        Storage::disk('local')->put('selfies/s.jpg', 'x');
+        Storage::disk('public')->put('visits/p.jpg', 'x');
+        Attendance::create(['uuid' => (string) Str::uuid(), 'employee_id' => $e->id, 'type' => 'in',
+            'lat' => 22.5, 'lng' => 88.3, 'at' => now()->subYear(), 'selfie_path' => 'selfies/s.jpg']);
+        $visit = Visit::create(['uuid' => (string) Str::uuid(), 'employee_id' => $e->id,
+            'customer_id' => Customer::create(['name' => 'S', 'phone' => '9800000001'])->id, 'outcome' => 'order',
+            'started_at' => now()->subYear(), 'submitted_at' => now()->subYear(), 'lat' => 22.5, 'lng' => 88.3,
+            'total_amount' => 5000]);
+        $visit->photos()->create(['path' => 'visits/p.jpg', 'source' => 'camera']);
+
+        $this->artisan('tracker:purge-employee')->assertSuccessful();
+
+        $e->refresh();
+        $this->assertSame("Former employee #{$e->id}", $e->name);
+        $this->assertNull($e->email);
+        $this->assertSame(0, Location::where('employee_id', $e->id)->count());
+        $this->assertSame(0, $visit->photos()->count());
+        $this->assertNull(Attendance::sole()->selfie_path);
+        Storage::disk('local')->assertMissing('selfies/s.jpg');
+        Storage::disk('public')->assertMissing('visits/p.jpg');
+        $this->assertEquals(5000, (float) $visit->fresh()->total_amount); // sales history kept
+        $this->assertSame('Asha', $recent->fresh()->name);                // < 12 months: untouched
+    }
 }
 ```
 
@@ -657,7 +844,8 @@ php artisan test --filter=StaffAccessTest
 - [ ] Migration run; User model rules + policy guards added
 - [ ] `tracker:create-admin` works; seeder admin removed
 - [ ] `RoleSeeder` creates 5 roles with matrix permissions
-- [ ] Staff and Field Employees pages with reset-password / force-logout actions
+- [ ] Staff and Field Employees pages with reset-password / force-logout actions (`->authorize()` on the record)
+- [ ] `tracker:purge-employee` scheduled daily; first-login (temp password + 2FA setup) works without a redirect loop
 - [ ] Forced password change works for staff (web) and employees (API)
 - [ ] 2FA required for staff
 - [ ] `StaffAccessTest` passes

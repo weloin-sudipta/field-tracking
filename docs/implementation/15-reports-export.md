@@ -1,4 +1,4 @@
-# Step 15 — Reports + Excel / PDF Export
+# Step 15 — Reports + Excel Export / Print
 
 Turn the data from Steps 6, 8 and 11 into the reports managers and HR actually use, each with filters and a download: **distance & time** per employee (day / week / month), the **monthly attendance sheet** (one row per employee, one column per day, totals for payroll), **sales by employee** and **sales by product**.
 
@@ -10,8 +10,8 @@ Turn the data from Steps 6, 8 and 11 into the reports managers and HR actually u
 
 | Report | Page | Shows | Download |
 |---|---|---|---|
-| **Distance & time** | `DailySummaryResource` (new, view-only) | One row per employee per day: distance, moving, stopped, stops, longest stop, top speed, first/last point, fake-GPS points. Group by employee → totals per employee for the chosen dates | Excel |
-| **Attendance sheet** | `AttendanceSheet` page (new) | Month grid: P / L / H / AC / A / O per day, totals: present, late, half days, absent, off, worked hours | Excel, **PDF** (print / sign) |
+| **Distance & time** | `DailySummaryResource` (view-only, built in Step 14.7) | One row per employee per day: distance, moving, stopped, stops, longest stop, top speed, first/last point, fake-GPS points. Group by employee → totals per employee for the chosen dates | Excel |
+| **Attendance sheet** | `AttendanceSheet` page (new) | Month grid: P / LT / H / AC / A / O / L per day, totals: present, late, half days, absent, off, leave, worked hours | Excel, **Print / Save as PDF** (browser, to sign) |
 | **Sales by employee** | Visits resource (Step 8) + grouping and totals | Visits, orders, deal total, paid, pending, average rating, grouped by employee / store / outcome | Excel |
 | **Sales by product** | `ProductSales` page (new) | Per product: visits, quantity, deal total, paid, pending | Excel |
 
@@ -23,22 +23,22 @@ Week and month = the date filter. There are no separate weekly / monthly pages.
 
 | Topic | Choice | Why |
 |---|---|---|
-| Excel | **OpenSpout** (already installed with Filament), streamed `.xlsx` | No new package; streams row by row, so a big month never runs out of memory on shared hosting |
-| PDF | **barryvdh/laravel-dompdf** (PLAN §1) | Plain HTML → PDF, no server binaries |
-| PDF for which reports | Attendance sheet only | It's the one that gets printed and signed. Other reports are read in Excel |
+| Excel | **OpenSpout** (already installed with Filament), `.xlsx` written row by row | No new package |
+| Download | Plain **GET** link (`/export/{report}?filters[...]`) to a small controller, same `can()` check as the page. Filament actions only point at it (`->url()`) | A file streamed from a Livewire action goes through Livewire's response (buffered, base64 in JSON); a GET response streams straight to the browser |
+| PDF | **None on the server.** The attendance sheet has print CSS (A4 landscape, signature lines) and a **Print / Save as PDF** button (`window.print()`) | No PDF package, fonts or memory limits on shared hosting; every browser saves a PDF from the print dialog, Indian scripts included |
+| Print for which reports | Attendance sheet only | It's the one that gets printed and signed. Other reports are read in Excel |
 | Filament's built-in export action | Not used | Needs a queue worker + job batches; shared hosting has only cron |
-| Exported rows | Exactly what the table shows (current filters, search, sort) | "What you see is what you download" |
+| Exported rows | The table's **filters** (dates, employee, outcome), carried in the download link. Search box and column sort are not carried; the file has a fixed sort | A GET link can't see Livewire state; filters are what managers actually set |
 | Who can export | Anyone who can view the report | Same data either way. Restrict later if needed |
 | Totals | Filament column summarizers + table grouping | Built in, no custom SQL |
-| Attendance logic | Same `AttendanceDay::summarize()` as the Daily page (Step 11) | The sheet can never disagree with the Daily page |
-| Days before an employee was added | Blank, not Absent | New joiners shouldn't show 20 absents |
+| Attendance logic | Same `Employee::attendanceDays()` as the Daily page (Step 11.8): who is listed, join date, leave, `AttendanceDay::summarize()` | The sheet can never disagree with the Daily page |
+| Days before an employee was added / after they were deactivated | Blank, not Absent (`Employee::attendanceDays()`, Step 11.8) | New joiners and leavers shouldn't show 20 absents |
 
 ---
 
 ## 15.3 Setup
 
 ```bash
-composer require barryvdh/laravel-dompdf
 composer show openspout/openspout     # should already be there (Filament dependency); if not: composer require openspout/openspout
 ```
 
@@ -54,7 +54,7 @@ Follow the command's output: add the generated `resources/css/filament/admin/the
 
 ---
 
-## 15.4 Export helper
+## 15.4 Export helper + download route
 
 `app/Reports/Export.php`:
 
@@ -63,14 +63,13 @@ Follow the command's output: add the generated `resources/css/filament/admin/the
 
 namespace App\Reports;
 
-use Barryvdh\DomPDF\Facade\Pdf;
 use OpenSpout\Common\Entity\Row;
 use OpenSpout\Writer\XLSX\Writer;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 final class Export
 {
-    /** Streams an .xlsx. $rows can be a generator / LazyCollection → constant memory. */
+    /** Streams an .xlsx. $rows can be a generator / LazyCollection: rows are written one by one. */
     public static function xlsx(string $filename, array $headings, iterable $rows): StreamedResponse
     {
         return response()->streamDownload(function () use ($headings, $rows) {
@@ -83,117 +82,144 @@ final class Export
             $writer->close();
         }, $filename, ['Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']);
     }
-
-    public static function pdf(string $filename, string $view, array $data, string $orientation = 'portrait'): StreamedResponse
-    {
-        $pdf = Pdf::loadView($view, $data)->setPaper('a4', $orientation);
-
-        return response()->streamDownload(fn () => print($pdf->output()), $filename, ['Content-Type' => 'application/pdf']);
-    }
 }
 ```
 
 Numbers go into Excel as numbers (not "12.5 km" text), so managers can sum and chart them. Units are in the headings.
 
-Livewire sends a `StreamedResponse` returned from an action to the browser as a download.
+`app/Http/Controllers/ExportController.php` — every download, one place. The page's filter state comes in the query string (`filters[dates][from]=…`, the same shape as Filament's `$tableFilters`):
+
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Attendance;
+use App\Models\DailySummary;
+use App\Models\Visit;
+use App\Models\VisitItem;
+use App\Reports\AttendanceSheet;
+use App\Reports\Export;
+use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+
+class ExportController extends Controller
+{
+    private const MODEL = [   // report => model whose viewAny the page itself checks
+        'distance' => DailySummary::class,
+        'attendance' => Attendance::class,
+        'visits' => Visit::class,
+        'products' => Visit::class,
+    ];
+
+    public function __invoke(Request $request, string $report)
+    {
+        abort_unless(isset(self::MODEL[$report]), 404);
+        abort_unless($request->user()?->is_active && $request->user()->can('viewAny', self::MODEL[$report]), 403);
+
+        $tz = config('app.display_timezone');
+        $f = fn (string $key) => $request->input("filters.$key");
+        $day = fn (?string $d, int $add = 0) => Carbon::parse($d, $tz)->addDays($add)->startOfDay()->utc();
+        $stamp = now($tz)->format('Y-m-d');
+
+        return match ($report) {
+            'distance' => Export::xlsx("distance-$stamp.xlsx",
+                ['Date', 'Employee', 'Distance (km)', 'Moving (h)', 'Stopped (h)', 'Stops', 'Longest stop (min)',
+                    'Top speed (km/h)', 'First', 'Last', 'Fake GPS points'],
+                DailySummary::with('employee:id,name')
+                    ->when($f('dates.from'), fn ($q, $d) => $q->where('date', '>=', $d))
+                    ->when($f('dates.until'), fn ($q, $d) => $q->where('date', '<=', $d))
+                    ->when($f('employee.value'), fn ($q, $id) => $q->where('employee_id', $id))
+                    ->orderByDesc('date')->orderBy('id')->lazy()          // id: stable pages for lazy()
+                    ->map(fn (DailySummary $s) => [
+                        $s->date, $s->employee->name,
+                        round($s->distance_m / 1000, 2), round($s->moving_sec / 3600, 2), round($s->stopped_sec / 3600, 2),
+                        $s->stop_count, intdiv($s->longest_stop_sec, 60), round($s->max_speed * 3.6),
+                        $s->first_at?->tz($tz)->format('H:i'), $s->last_at?->tz($tz)->format('H:i'), $s->mock_points,
+                    ])),
+
+            'attendance' => AttendanceSheet::xlsx((string) $request->query('month')),   // 15.6
+
+            'visits' => Export::xlsx("visits-$stamp.xlsx",
+                ['Date', 'Time', 'Employee', 'Store', 'Store phone', 'City', 'Outcome', 'Products', 'Deal (₹)', 'Paid (₹)',
+                    'Pending (₹)', 'Payment', 'Follow-up on', 'Employee rating', 'Store review', 'Flags'],
+                Visit::with(['employee:id,name', 'customer:id,name,phone,city', 'items', 'review'])
+                    ->when($f('dates.from'), fn ($q, $d) => $q->where('started_at', '>=', $day($d)))
+                    ->when($f('dates.until'), fn ($q, $d) => $q->where('started_at', '<', $day($d, 1)))
+                    ->when($f('employee.value'), fn ($q, $id) => $q->where('employee_id', $id))
+                    ->when($f('outcome.value'), fn ($q, $o) => $q->where('outcome', $o))
+                    ->orderByDesc('submitted_at')->orderBy('id')->lazy()
+                    ->map(function (Visit $v) use ($tz) {
+                        $at = $v->submitted_at->tz($tz);
+
+                        return [
+                            $at->format('Y-m-d'), $at->format('H:i'), $v->employee->name,
+                            $v->customer->name, $v->customer->phone, $v->customer->city,
+                            config('visits.outcomes')[$v->outcome],
+                            $v->items->map(fn ($i) => $i->product_name.($i->quantity ? ' × '.(float) $i->quantity : ''))->join(', '),
+                            (float) $v->total_amount, (float) $v->paid_amount, (float) ($v->total_amount - $v->paid_amount),
+                            $v->payment_mode, $v->follow_up_on?->format('Y-m-d'), $v->rating, $v->review?->rating,
+                            implode(', ', array_filter([
+                                $v->is_mock ? 'fake GPS' : null,
+                                $v->distance_from_store_m > config('visits.far_from_store_m') ? "far from store ({$v->distance_from_store_m} m)" : null,
+                                $v->clock_suspect ? 'clock changed' : null,
+                            ])),
+                        ];
+                    })),
+
+            'products' => Export::xlsx("product-sales-$stamp.xlsx",
+                ['Product', 'Visits', 'Quantity', 'Deal (₹)', 'Paid (₹)', 'Pending (₹)'],
+                VisitItem::productSales()                                  // 15.8, one row per product (small)
+                    ->when($f('dates.from'), fn ($q, $d) => $q->where('visits.started_at', '>=', $day($d)))
+                    ->when($f('dates.until'), fn ($q, $d) => $q->where('visits.started_at', '<', $day($d, 1)))
+                    ->when($f('employee.value'), fn ($q, $id) => $q->where('visits.employee_id', $id))
+                    ->when($f('outcome.value'), fn ($q, $o) => $q->where('visits.outcome', $o))
+                    ->orderByDesc('deal')->get()
+                    ->map(fn (VisitItem $i) => [
+                        $i->product_name, (int) $i->visit_count, (float) $i->qty, (float) $i->deal, (float) $i->paid, (float) ($i->deal - $i->paid),
+                    ])),
+        };
+    }
+}
+```
+
+The filter keys (`dates`, `employee`, `outcome`) must match the filter names on each table (15.7: the Step 8 Visits filters; rename here if they differ). Filters not listed (e.g. "flagged") are not carried.
+
+`routes/web.php` — inside the admin domain group (next to the Step 11 selfie route):
+
+```php
+use App\Http\Controllers\ExportController;
+
+Route::get('/export/{report}', ExportController::class)->name('export');
+```
+
+Same session as the panel; a guest or a role without the page's permission gets 403. Each page's download action is a link:
+
+```php
+Action::make('excel')->label('Excel')->icon('heroicon-o-arrow-down-tray')->color('gray')
+    ->url(fn (HasTable $livewire) => route('export', ['report' => 'distance', 'filters' => $livewire->tableFilters])),
+```
 
 ---
 
 ## 15.5 Distance & time (`DailySummaryResource`)
 
-```bash
-php artisan make:filament-resource DailySummary
-php artisan shield:generate --all
-php artisan db:seed --class=RoleSeeder      # Step 7 matrix already has `dailysummary` (Manager, HR: view)
-```
-
-Delete the generated Create / Edit pages. Keep only `index`.
-
-This resource is also what gives `DailySummary` its Shield policy, which the Live map (Step 14) uses for access.
+The resource itself (columns, totals, grouping, filters) is built in Step 14.7, because the Live map needs its policy. This step only adds the download, in `table()`:
 
 ```php
-protected static ?string $navigationLabel = 'Distance & time';
-
-protected static string|UnitEnum|null $navigationGroup = 'Reports';   // v3: ?string
-
-protected static ?string $modelLabel = 'daily summary';
-
-public static function canCreate(): bool
-{
-    return false;
-}
-
-public static function table(Table $table): Table
-{
-    $tz = config('app.display_timezone');
-    // Filament passes the value as `$state` (arguments are injected by name)
-    $km = fn ($state) => number_format($state / 1000, 1).' km';
-    $hm = fn ($state) => sprintf('%d h %02d m', intdiv((int) $state, 3600), intdiv((int) $state % 3600, 60));
-    $kmh = fn ($state) => round($state * 3.6).' km/h';
-
-    return $table
-        ->defaultSort('date', 'desc')
-        ->columns([
-            TextColumn::make('date')->date('D, j M')->sortable(),
-            TextColumn::make('employee.name')->searchable()->sortable(),
-            TextColumn::make('distance_m')->label('Distance')->formatStateUsing($km)->sortable()
-                ->summarize(Sum::make()->label('Total')->formatStateUsing($km)),
-            TextColumn::make('moving_sec')->label('Moving')->formatStateUsing($hm)
-                ->summarize(Sum::make()->label('Total')->formatStateUsing($hm)),
-            TextColumn::make('stopped_sec')->label('Stopped')->formatStateUsing($hm)
-                ->summarize(Sum::make()->label('Total')->formatStateUsing($hm)),
-            TextColumn::make('stop_count')->label('Stops')->sortable()
-                ->summarize(Sum::make()->label('Total')),
-            TextColumn::make('longest_stop_sec')->label('Longest stop')->formatStateUsing($hm)
-                ->summarize(Max::make()->label('Max')->formatStateUsing($hm)),
-            TextColumn::make('max_speed')->label('Top speed')->formatStateUsing($kmh)
-                ->summarize(Max::make()->label('Max')->formatStateUsing($kmh)),
-            TextColumn::make('first_at')->label('First')->time('H:i', $tz),
-            TextColumn::make('last_at')->label('Last')->time('H:i', $tz),
-            TextColumn::make('mock_points')->label('Fake GPS')->color(fn (int $state) => $state ? 'danger' : null)
-                ->summarize(Sum::make()->label('Total')),
-        ])
-        ->groups([
-            Group::make('employee.name')->label('Employee')->collapsible(),
-        ])
-        ->filters([
-            Filter::make('dates')
-                ->schema([                                            // v3: ->form([...])
-                    DatePicker::make('from')->default(now($tz)->startOfMonth()),
-                    DatePicker::make('until')->default(now($tz)),
-                ])
-                ->query(fn (Builder $q, array $data) => $q
-                    ->when($data['from'], fn ($q, $d) => $q->where('date', '>=', $d))
-                    ->when($data['until'], fn ($q, $d) => $q->where('date', '<=', $d))),
-            SelectFilter::make('employee')->relationship('employee', 'name')->searchable()->preload(),
-        ])
-        ->headerActions([
-            Action::make('excel')->label('Excel')->icon('heroicon-o-arrow-down-tray')->color('gray')
-                ->action(fn (HasTable $livewire) => Export::xlsx(
-                    'distance-'.now($tz)->format('Y-m-d').'.xlsx',
-                    ['Date', 'Employee', 'Distance (km)', 'Moving (h)', 'Stopped (h)', 'Stops', 'Longest stop (min)',
-                        'Top speed (km/h)', 'First', 'Last', 'Fake GPS points'],
-                    $livewire->getFilteredSortedTableQuery()->with('employee:id,name')->lazy()
-                        ->map(fn (DailySummary $s) => [
-                            $s->date, $s->employee->name,
-                            round($s->distance_m / 1000, 2), round($s->moving_sec / 3600, 2), round($s->stopped_sec / 3600, 2),
-                            $s->stop_count, intdiv($s->longest_stop_sec, 60), round($s->max_speed * 3.6),
-                            $s->first_at?->tz($tz)->format('H:i'), $s->last_at?->tz($tz)->format('H:i'), $s->mock_points,
-                        ]),
-                )),
-        ]);
-}
+->headerActions([
+    Action::make('excel')->label('Excel')->icon('heroicon-o-arrow-down-tray')->color('gray')
+        ->url(fn (HasTable $livewire) => route('export', ['report' => 'distance', 'filters' => $livewire->tableFilters])),
+])
 ```
 
-**Monthly per employee** = set the dates to the month and group by Employee. Each group gets its own totals row, plus a grand total at the bottom.
-
-> Filament v3: `Filament\Tables\Actions\Action`, `->form()` on the filter, `protected static ?string $navigationGroup`. Summarizers: `Filament\Tables\Columns\Summarizers\{Sum, Max}`, grouping: `Filament\Tables\Grouping\Group`.
+> Filament v3: `Filament\Tables\Actions\Action`.
 
 ---
 
 ## 15.6 Attendance sheet
 
-### Data (one place for page, Excel and PDF)
+### Data (one place for page, Excel and print)
 
 `app/Reports/AttendanceSheet.php`:
 
@@ -202,75 +228,60 @@ public static function table(Table $table): Table
 
 namespace App\Reports;
 
-use App\Models\Attendance;
 use App\Models\Employee;
 use App\Models\Holiday;
-use App\Tracking\AttendanceDay;
 use App\Tracking\WorkCalendar;
 use Illuminate\Support\Carbon;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /** Monthly attendance grid: one row per employee, one cell per day. */
 final class AttendanceSheet
 {
-    /** AttendanceDay status → cell code ('L' = present but late, set below) */
+    /** AttendanceDay status → cell code ('LT' = present but late, set below) */
     private const CODES = [
         'present' => 'P', 'half_day' => 'H', 'auto_checkout' => 'AC', 'absent' => 'A',
-        'off' => 'O', 'working' => 'W', 'on_break' => 'W', 'not_yet' => '',
+        'off' => 'O', 'leave' => 'L', 'working' => 'W', 'on_break' => 'W', 'not_yet' => '',
     ];
 
     public const LEGEND = [
-        'P' => 'Present', 'L' => 'Present, late', 'H' => 'Half day', 'AC' => 'Forgot to check out (auto check-out)',
-        'A' => 'Absent', 'O' => 'Off day / holiday', 'W' => 'Working now',
+        'P' => 'Present', 'LT' => 'Present, late', 'H' => 'Half day', 'AC' => 'Forgot to check out (auto check-out)',
+        'A' => 'Absent', 'O' => 'Off day / holiday', 'L' => 'Leave', 'W' => 'Working now',
     ];
 
     /**
      * @param  string  $month  Y-m
      * @return array{month: Carbon, days: array<string, ?string>, rows: array}
-     *   days: date => off reason (null = working day)
-     *   rows: [employee, cells: date => [code, title], totals: [present, late, half_day, absent, off, worked_min]]
+     *   days: date => company off reason (null = working day)
+     *   rows: [employee, cells: date => [code, title], totals: [present, late, half_day, absent, off, leave, worked_min]]
      */
     public static function build(string $month): array
     {
         $tz = config('app.display_timezone');
         $first = Carbon::parse("$month-01", $tz);
-        $end = $first->copy()->addMonth();
-        $now = now();
-        $today = $now->copy()->tz($tz)->toDateString();
         $holidays = Holiday::all();
 
-        $records = Attendance::where('at', '>=', $first->copy()->utc())->where('at', '<', $end->copy()->utc())
-            ->orderBy('at')->orderBy('id')->get()
-            ->groupBy(fn (Attendance $a) => $a->employee_id.'|'.$a->at->copy()->tz($tz)->toDateString());
-
-        // Active employees + anyone deactivated later who still has records this month
-        $withRecords = $records->keys()->map(fn ($key) => (int) strtok($key, '|'))->unique();
-        $employees = Employee::where('is_active', true)->orWhereIn('id', $withRecords)->orderBy('name')->get();
-
         $days = [];
-        for ($d = $first->copy(); $d->lt($end); $d->addDay()) {
-            $days[$d->toDateString()] = WorkCalendar::offReason($d, $holidays);
+        for ($d = $first->copy(); $d->month === $first->month; $d->addDay()) {
+            $days[$d->toDateString()] = WorkCalendar::offReason($d, $holidays);   // column tint: company calendar
         }
 
-        $rows = $employees->map(function (Employee $e) use ($days, $records, $tz, $now, $today) {
-            $joined = $e->created_at->copy()->tz($tz)->toDateString();
+        // Same people, join dates, leave and day logic as the Daily page (Step 11.8)
+        $rows = Employee::attendanceDays(array_key_first($days), array_key_last($days))->map(function (array $row) {
             $cells = [];
-            $totals = ['present' => 0, 'late' => 0, 'half_day' => 0, 'absent' => 0, 'off' => 0, 'worked_min' => 0];
+            $totals = ['present' => 0, 'late' => 0, 'half_day' => 0, 'absent' => 0, 'off' => 0, 'leave' => 0, 'worked_min' => 0];
 
-            foreach ($days as $date => $off) {
-                if ($date > $today || $date < $joined) {
+            foreach ($row['days'] as $date => $s) {
+                if ($s === null) {                                  // future, or before the employee was added
                     $cells[$date] = ['code' => '', 'title' => ''];
                     continue;
                 }
 
-                $s = AttendanceDay::summarize($e->duty_start, $e->duty_end, $records->get("{$e->id}|$date", []),
-                    $date, $tz, $now, config('attendance'), $off);
-
-                $code = $s['status'] === 'present' && $s['late_min'] ? 'L' : self::CODES[$s['status']];
+                $code = $s['status'] === 'present' && $s['late_min'] ? 'LT' : self::CODES[$s['status']];
                 $cells[$date] = ['code' => $code, 'title' => implode(' · ', array_filter([
                     $s['in'] ? $s['in']->format('H:i').($s['out'] ? '–'.$s['out']->format('H:i') : '') : null,
                     $s['late_min'] ? "late {$s['late_min']} min" : null,
                     $s['worked_min'] !== null ? sprintf('%d:%02d worked', intdiv($s['worked_min'], 60), $s['worked_min'] % 60) : null,
-                    $s['status'] === 'off' ? $s['off_reason'] : null,
+                    in_array($s['status'], ['off', 'leave'], true) ? $s['off_reason'] : null,
                 ]))];
 
                 match ($s['status']) {
@@ -278,22 +289,43 @@ final class AttendanceSheet
                     'half_day' => $totals['half_day']++,
                     'absent' => $totals['absent']++,
                     'off' => $totals['off']++,
+                    'leave' => $totals['leave']++,
                     default => null,
                 };
                 $totals['late'] += $s['late_min'] ? 1 : 0;
                 $totals['worked_min'] += $s['worked_min'] ?? 0;
             }
 
-            return ['employee' => $e, 'cells' => $cells, 'totals' => $totals];
+            return ['employee' => $row['employee'], 'cells' => $cells, 'totals' => $totals];
         });
 
-        return ['month' => $first, 'days' => $days, 'rows' => $rows->all()];
+        return ['month' => $first, 'days' => $days, 'rows' => $rows->values()->all()];
+    }
+
+    /** Excel download (ExportController, 15.4). */
+    public static function xlsx(string $month): StreamedResponse
+    {
+        abort_unless(preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month) === 1, 404);
+        $sheet = self::build($month);
+
+        return Export::xlsx(
+            "attendance-{$month}.xlsx",
+            array_merge(['Employee', 'Phone'], array_map(fn ($d) => (int) substr($d, 8), array_keys($sheet['days'])),
+                ['Present', 'Late', 'Half day', 'Absent', 'Off', 'Leave', 'Worked (h)']),
+            array_map(fn (array $r) => array_merge(
+                [$r['employee']->name, $r['employee']->phone],
+                array_column($r['cells'], 'code'),
+                [$r['totals']['present'], $r['totals']['late'], $r['totals']['half_day'], $r['totals']['absent'],
+                    $r['totals']['off'], $r['totals']['leave'], round($r['totals']['worked_min'] / 60, 1)],
+            ), $sheet['rows']),
+        );
     }
 }
 ```
 
 Counting rules:
-- **Present** includes late days, auto check-out days (the employee did come) and days worked on an off day.
+- **Present** includes late days, auto check-out days (the employee did come) and days worked on an off day or leave.
+- **Leave** (L) is a per-employee rule in the holiday calendar (Step 11.6); the column isn't tinted because others work that day.
 - **Half day** is separate. HR decides how it counts for pay.
 - **Worked hours** exclude auto check-out days. Their end time is unknown (Step 11).
 
@@ -310,7 +342,6 @@ namespace App\Filament\Pages;
 
 use App\Models\Attendance;
 use App\Reports\AttendanceSheet as Sheet;
-use App\Reports\Export;
 use BackedEnum;
 use Filament\Actions\Action;
 use Filament\Pages\Page;
@@ -364,28 +395,10 @@ class AttendanceSheet extends Page
             Action::make('next')->icon('heroicon-o-chevron-right')->color('gray')->action(fn () => $shift(1))
                 ->disabled(fn () => $this->month >= now(config('app.display_timezone'))->format('Y-m')),
             Action::make('excel')->label('Excel')->icon('heroicon-o-arrow-down-tray')->color('gray')
-                ->action(fn () => $this->excel()),
-            Action::make('pdf')->label('PDF')->icon('heroicon-o-document-arrow-down')->color('gray')
-                ->action(fn () => Export::pdf("attendance-{$this->month}.pdf", 'reports.attendance-sheet-pdf',
-                    ['sheet' => $this->sheet(), 'legend' => Sheet::LEGEND], 'landscape')),
+                ->url(fn () => route('export', ['report' => 'attendance', 'month' => $this->month])),
+            Action::make('print')->label('Print / Save as PDF')->icon('heroicon-o-printer')->color('gray')
+                ->alpineClickHandler('window.print()'),                // browser print dialog → printer or "Save as PDF"
         ];
-    }
-
-    private function excel()
-    {
-        $sheet = $this->sheet();
-
-        return Export::xlsx(
-            "attendance-{$this->month}.xlsx",
-            array_merge(['Employee', 'Phone'], array_map(fn ($d) => (int) substr($d, 8), array_keys($sheet['days'])),
-                ['Present', 'Late', 'Half day', 'Absent', 'Off', 'Worked (h)']),
-            array_map(fn (array $r) => array_merge(
-                [$r['employee']->name, $r['employee']->phone],
-                array_column($r['cells'], 'code'),
-                [$r['totals']['present'], $r['totals']['late'], $r['totals']['half_day'], $r['totals']['absent'],
-                    $r['totals']['off'], round($r['totals']['worked_min'] / 60, 1)],
-            ), $sheet['rows']),
-        );
     }
 }
 ```
@@ -412,10 +425,31 @@ Action::make('sheet')->label('Monthly sheet')->icon('heroicon-o-table-cells')->c
         .as .name { position:sticky; left:0; z-index:2; text-align:left; background:var(--as-bg, #fff); min-width:160px; }
         .dark .as-wrap { --as-bg:#18181b; }
         .as .off { background:rgba(127,127,127,.08); }
-        .c-P { color:#0F7A4F; } .c-L { color:#B45309; font-weight:600; } .c-H { color:#B45309; } .c-AC { color:#B45309; }
-        .c-A { color:#DC2626; font-weight:600; } .c-O { color:#6B7280; } .c-W { color:#2563EB; }
-        .dark .c-P { color:#34D399; } .dark .c-A { color:#F87171; } .dark .c-L, .dark .c-H, .dark .c-AC { color:#F2B95A; }
+        .c-P { color:#0F7A4F; } .c-LT { color:#B45309; font-weight:600; } .c-H { color:#B45309; } .c-AC { color:#B45309; }
+        .c-A { color:#DC2626; font-weight:600; } .c-O, .c-L { color:#6B7280; } .c-W { color:#2563EB; }
+        .dark .c-P { color:#34D399; } .dark .c-A { color:#F87171; } .dark .c-LT, .dark .c-H, .dark .c-AC { color:#F2B95A; }
+        .as-print { display:none; }
+
+        /* Print / Save as PDF: only the sheet, A4 landscape, black on white, signature lines */
+        @media print {
+            @page { size: A4 landscape; margin: 10mm; }
+            body * { visibility:hidden; }
+            .as-sheet, .as-sheet * { visibility:visible; }
+            .as-sheet { position:absolute; left:0; top:0; width:100%; }
+            .as-print { display:block; }
+            .as-wrap { overflow:visible; max-height:none; border:0; border-radius:0; }
+            .as { width:100%; font-size:7pt; }
+            .as th, .as td { padding:1px 2px; border:.5px solid #999; color:#000 !important; background:#fff; }
+            .as thead th, .as .name { position:static; }
+            .as .off { background:#eee; }
+            .as thead { display:table-header-group; }        /* header row repeats on every page */
+            .as tr { break-inside:avoid; }
+            .as-sign { display:flex; gap:4rem; margin-top:2rem; font-size:9pt; }
+        }
     </style>
+
+    <div class="as-sheet">
+    <h1 class="as-print" style="font-size:12pt; margin:0 0 6px;">{{ config('app.name') }} · Attendance {{ $sheet['month']->format('F Y') }}</h1>
 
     <div class="as-wrap">
         <table class="as">
@@ -427,7 +461,7 @@ Action::make('sheet')->label('Monthly sheet')->icon('heroicon-o-table-cells')->c
                             {{ (int) substr($date, 8) }}<br><small>{{ \Illuminate\Support\Carbon::parse($date)->format('D')[0] }}</small>
                         </th>
                     @endforeach
-                    <th>Present</th><th>Late</th><th>Half</th><th>Absent</th><th>Off</th><th>Hours</th>
+                    <th>Present</th><th>Late</th><th>Half</th><th>Absent</th><th>Off</th><th>Leave</th><th>Hours</th>
                 </tr>
             </thead>
             <tbody>
@@ -442,6 +476,7 @@ Action::make('sheet')->label('Monthly sheet')->icon('heroicon-o-table-cells')->c
                         <td>{{ $row['totals']['half_day'] }}</td>
                         <td>{{ $row['totals']['absent'] }}</td>
                         <td>{{ $row['totals']['off'] }}</td>
+                        <td>{{ $row['totals']['leave'] }}</td>
                         <td>{{ number_format($row['totals']['worked_min'] / 60, 1) }}</td>
                     </tr>
                 @empty
@@ -456,70 +491,16 @@ Action::make('sheet')->label('Monthly sheet')->icon('heroicon-o-table-cells')->c
             <b class="c-{{ $code }}">{{ $code }}</b> {{ $label }}@if (! $loop->last) · @endif
         @endforeach
         · Hover a cell for times.
+        <span class="as-print">Printed {{ now(config('app.display_timezone'))->format('j M Y, H:i') }}</span>
     </p>
+    <div class="as-print as-sign">
+        <span>Prepared by: ____________________</span><span>Approved by: ____________________</span>
+    </div>
+    </div>
 </x-filament-panels::page>
 ```
 
-### PDF view
-
-`resources/views/reports/attendance-sheet-pdf.blade.php` (Dompdf: plain tables + inline CSS, no flex/grid):
-
-```blade
-<!doctype html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <style>
-        @page { margin: 24px; }
-        body { font-family: DejaVu Sans, sans-serif; font-size: 7pt; color: #111; }
-        h1 { font-size: 12pt; margin: 0 0 6px; }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { border: 0.5px solid #bbb; padding: 2px; text-align: center; }
-        td.name, th.name { text-align: left; white-space: nowrap; }
-        .off { background: #eee; }
-        .A { color: #c00; font-weight: bold; } .L { color: #b45309; font-weight: bold; }
-        .sign { margin-top: 28px; width: 100%; } .sign td { border: 0; text-align: left; padding-top: 24px; }
-    </style>
-</head>
-<body>
-    <h1>{{ config('app.name') }} · Attendance {{ $sheet['month']->format('F Y') }}</h1>
-    <table>
-        <thead>
-            <tr>
-                <th class="name">Employee</th>
-                @foreach ($sheet['days'] as $date => $off)
-                    <th class="{{ $off ? 'off' : '' }}">{{ (int) substr($date, 8) }}</th>
-                @endforeach
-                <th>P</th><th>Late</th><th>Half</th><th>Abs</th><th>Off</th><th>Hours</th>
-            </tr>
-        </thead>
-        <tbody>
-            @foreach ($sheet['rows'] as $row)
-                <tr>
-                    <td class="name">{{ $row['employee']->name }}</td>
-                    @foreach ($row['cells'] as $date => $cell)
-                        <td class="{{ $sheet['days'][$date] ? 'off' : '' }} {{ $cell['code'] }}">{{ $cell['code'] }}</td>
-                    @endforeach
-                    <td>{{ $row['totals']['present'] }}</td>
-                    <td>{{ $row['totals']['late'] }}</td>
-                    <td>{{ $row['totals']['half_day'] }}</td>
-                    <td>{{ $row['totals']['absent'] }}</td>
-                    <td>{{ $row['totals']['off'] }}</td>
-                    <td>{{ number_format($row['totals']['worked_min'] / 60, 1) }}</td>
-                </tr>
-            @endforeach
-        </tbody>
-    </table>
-    <p>
-        @foreach ($legend as $code => $label){{ $code }} = {{ $label }}@if (! $loop->last) · @endif @endforeach
-        · Generated {{ now(config('app.display_timezone'))->format('j M Y, H:i') }}
-    </p>
-    <table class="sign"><tr><td>Prepared by: ____________________</td><td>Approved by: ____________________</td></tr></table>
-</body>
-</html>
-```
-
-`DejaVu Sans` ships with Dompdf and covers ₹ and Indian names in Latin script. Names in Hindi / Bengali script need a Noto font registered in Dompdf (add when needed).
+**Print / Save as PDF** opens the browser's print dialog; the print CSS hides the panel (menu, top bar, buttons) and prints only the sheet with a title and signature lines. Chrome / Edge: set Destination "Save as PDF" for a file. Many employees → several pages, each with the day header. The browser's own fonts render Hindi / Bengali names too.
 
 ---
 
@@ -557,38 +538,16 @@ TextColumn::make('rating')->label('★')
         ->getTitleFromRecordUsing(fn (Visit $v) => config('visits.outcomes')[$v->outcome]),
 ])
 
-// Table: download
+// Table: download (rows built in ExportController, 15.4 — same columns as before: date, store, products, deal, paid, pending, flags …)
 ->headerActions([
     Action::make('excel')->label('Excel')->icon('heroicon-o-arrow-down-tray')->color('gray')
-        ->action(fn (HasTable $livewire) => Export::xlsx(
-            'visits-'.now(config('app.display_timezone'))->format('Y-m-d').'.xlsx',
-            ['Date', 'Time', 'Employee', 'Store', 'Store phone', 'City', 'Outcome', 'Products', 'Deal (₹)', 'Paid (₹)',
-                'Pending (₹)', 'Payment', 'Follow-up on', 'Employee rating', 'Store review', 'Flags'],
-            $livewire->getFilteredSortedTableQuery()->with(['employee:id,name', 'customer:id,name,phone,city', 'items', 'review'])->lazy()
-                ->map(function (Visit $v) {
-                    $at = $v->submitted_at->tz(config('app.display_timezone'));
-
-                    return [
-                        $at->format('Y-m-d'), $at->format('H:i'), $v->employee->name,
-                        $v->customer->name, $v->customer->phone, $v->customer->city,
-                        config('visits.outcomes')[$v->outcome],
-                        $v->items->map(fn ($i) => $i->product_name.($i->quantity ? ' × '.(float) $i->quantity : ''))->join(', '),
-                        (float) $v->total_amount, (float) $v->paid_amount, (float) ($v->total_amount - $v->paid_amount),
-                        $v->payment_mode, $v->follow_up_on?->format('Y-m-d'), $v->rating, $v->review?->rating,
-                        implode(', ', array_filter([
-                            $v->is_mock ? 'fake GPS' : null,
-                            $v->distance_from_store_m > config('visits.far_from_store_m') ? "far from store ({$v->distance_from_store_m} m)" : null,
-                            $v->clock_suspect ? 'clock changed' : null,
-                        ])),
-                    ];
-                }),
-        )),
+        ->url(fn (HasTable $livewire) => route('export', ['report' => 'visits', 'filters' => $livewire->tableFilters])),
 ])
 ```
 
 Typical use: filter **this month**, group by **Employee** → each employee's visits, orders, deal, paid, pending and average rating.
 
-> Filament v3: same summarizer and group classes; `->headerActions([Tables\Actions\Action::make(...)])`. If `Count::make()->query()` is missing in the installed version, drop the "Orders" count and use the Outcome filter instead.
+> Filament v3: same summarizer and group classes; `->headerActions([Tables\Actions\Action::make(...)])`. Step 8's filter names must be `dates` (from / until), `employee`, `outcome` for the download to carry them (15.4). If `Count::make()->query()` is missing in the installed version, drop the "Orders" count and use the Outcome filter instead.
 
 ---
 
@@ -604,7 +563,6 @@ namespace App\Filament\Pages;
 use App\Models\Employee;
 use App\Models\Visit;
 use App\Models\VisitItem;
-use App\Reports\Export;
 use BackedEnum;
 use Filament\Actions\Action;
 use Filament\Forms\Components\DatePicker;
@@ -641,12 +599,7 @@ class ProductSales extends Page implements HasTable
         $tz = config('app.display_timezone');
 
         return $table
-            ->query(VisitItem::query()
-                ->join('visits', 'visits.id', '=', 'visit_items.visit_id')
-                ->selectRaw('MIN(visit_items.id) AS id, visit_items.product_name,
-                    COUNT(DISTINCT visit_items.visit_id) AS visit_count, SUM(visit_items.quantity) AS qty,
-                    SUM(visit_items.deal_amount) AS deal, SUM(visit_items.paid_amount) AS paid')
-                ->groupBy('visit_items.product_name'))
+            ->query(VisitItem::productSales())
             ->defaultSort('deal', 'desc')
             ->columns([
                 TextColumn::make('product_name')->label('Product')->searchable(),
@@ -673,15 +626,26 @@ class ProductSales extends Page implements HasTable
             ])
             ->headerActions([
                 Action::make('excel')->label('Excel')->icon('heroicon-o-arrow-down-tray')->color('gray')
-                    ->action(fn () => Export::xlsx(
-                        'product-sales-'.now($tz)->format('Y-m-d').'.xlsx',
-                        ['Product', 'Visits', 'Quantity', 'Deal (₹)', 'Paid (₹)', 'Pending (₹)'],
-                        $this->getFilteredSortedTableQuery()->get()->map(fn (VisitItem $i) => [
-                            $i->product_name, (int) $i->visit_count, (float) $i->qty, (float) $i->deal, (float) $i->paid, (float) ($i->deal - $i->paid),
-                        ]),
-                    )),
+                    ->url(fn () => route('export', ['report' => 'products', 'filters' => $this->tableFilters])),
             ]);
     }
+}
+```
+
+`app/Models/VisitItem.php` — add (one query for the page and the download):
+
+```php
+use Illuminate\Database\Eloquent\Builder;
+
+/** One row per product name: visits, quantity, deal, paid. Filters go on `visits.*` columns. */
+public static function productSales(): Builder
+{
+    return static::query()
+        ->join('visits', 'visits.id', '=', 'visit_items.visit_id')
+        ->selectRaw('MIN(visit_items.id) AS id, visit_items.product_name,
+            COUNT(DISTINCT visit_items.visit_id) AS visit_count, SUM(visit_items.quantity) AS qty,
+            SUM(visit_items.deal_amount) AS deal, SUM(visit_items.paid_amount) AS paid')
+        ->groupBy('visit_items.product_name');
 }
 ```
 
@@ -710,10 +674,9 @@ No new permissions beyond the `dailysummary` ones Shield generates for the new r
 | Item | When |
 |---|---|
 | Scheduled email of reports (e.g. attendance sheet on the 1st) | If HR asks; a monthly scheduled command calling the same `Export` |
-| PDF for distance / sales | When someone needs to print them; same `Export::pdf()` + a view |
+| Print view for distance / sales | When someone needs to print them; same print CSS approach as the attendance sheet |
 | Targets vs achievement | Needs targets per employee (PLAN §3 "Sales and visits") |
 | Charts on the dashboard (km per day, sales per week) | Filament chart widgets on these same queries, if wanted |
-| Leave days in the sheet | When leave requests exist (Step 11 "Not covered") |
 
 ---
 
@@ -726,11 +689,17 @@ No new permissions beyond the `dailysummary` ones Shield generates for the new r
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\Attendances\Pages\DailyAttendance;
 use App\Models\Employee;
+use App\Models\Holiday;
+use App\Models\User;
 use App\Reports\AttendanceSheet;
+use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
+use Livewire\Livewire;
+use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
 class AttendanceSheetTest extends TestCase
@@ -758,23 +727,50 @@ class AttendanceSheetTest extends TestCase
         $this->punch($rahul, 'in', '2026-12-01 09:05');  $this->punch($rahul, 'out', '2026-12-01 18:00');   // P
         $this->punch($rahul, 'in', '2026-12-02 09:40');  $this->punch($rahul, 'out', '2026-12-02 18:00');   // L (late 40)
         $this->punch($rahul, 'in', '2026-12-04 09:00');  $this->punch($rahul, 'out', '2026-12-04 12:00');   // H (3 h)
+        Holiday::create(['type' => 'once', 'date' => '2026-12-07', 'employee_id' => $rahul->id, 'reason' => 'Sick']); // L
 
         $sheet = AttendanceSheet::build('2026-12');
         $rows = collect($sheet['rows'])->keyBy(fn ($r) => $r['employee']->name);
         $codes = fn (string $name) => array_column($rows[$name]['cells'], 'code');
 
-        // Dec 1–10: Tue P, Wed L, Thu A, Fri H, Sat A, Sun O, Mon–Wed A, Thu (today, not yet) blank
-        $this->assertSame(['P', 'L', 'A', 'H', 'A', 'O', 'A', 'A', 'A', ''], array_slice($codes('Rahul'), 0, 10));
+        // Dec 1–10: Tue P, Wed LT (late), Thu A, Fri H, Sat A, Sun O, Mon L (leave), Tue–Wed A, Thu (today, not yet) blank
+        $this->assertSame(['P', 'LT', 'A', 'H', 'A', 'O', 'L', 'A', 'A', ''], array_slice($codes('Rahul'), 0, 10));
         $this->assertSame('', $codes('Rahul')[10]);                                   // future
         $this->assertSame(
-            ['present' => 2, 'late' => 1, 'half_day' => 1, 'absent' => 5, 'off' => 1, 'worked_min' => 535 + 500 + 180],
+            ['present' => 2, 'late' => 1, 'half_day' => 1, 'absent' => 4, 'off' => 1, 'leave' => 1, 'worked_min' => 535 + 500 + 180],
             $rows['Rahul']['totals'],
         );
 
         // Priya added on Dec 5 → blank before, absent after
-        $this->assertSame(['', '', '', '', 'A', 'O'], array_slice($codes('Priya'), 0, 6));
+        $this->assertSame(['', '', '', '', 'A', 'O', 'A'], array_slice($codes('Priya'), 0, 7));   // Rahul's leave isn't hers
         $this->assertCount(31, $sheet['days']);
-        $this->assertSame('Weekly off (Sunday, default)', $sheet['days']['2026-12-06']);
+        $this->assertSame('Weekly off', $sheet['days']['2026-12-06']);          // seeded rule (Step 11.6)
+        $this->assertNull($sheet['days']['2026-12-07']);                        // leave doesn't tint the column
+    }
+
+    public function test_daily_page_lists_the_same_people_as_the_sheet(): void
+    {
+        $this->travelTo($this->ist('2026-12-03 18:00'));
+        Employee::create(['name' => 'Rahul', 'phone' => '9000000001', 'password' => 'x', 'created_at' => $this->ist('2026-11-20 10:00')]);
+        Employee::create(['name' => 'Priya', 'phone' => '9000000002', 'password' => 'x', 'created_at' => $this->ist('2026-12-05 10:00')]);
+        $gone = Employee::create(['name' => 'Old', 'phone' => '9000000003', 'password' => 'x', 'created_at' => $this->ist('2026-11-01 10:00')]);
+        $this->punch($gone, 'in', '2026-12-02 09:00');
+        $gone->update(['is_active' => false]);                                  // deactivated Dec 3 (Step 7 sets deactivated_at)
+        $this->travelTo($this->ist('2026-12-10 12:00'));
+
+        $admin = User::create(['name' => 'A', 'email' => 'a@test.local', 'password' => 'x', 'is_active' => true]);
+        $admin->assignRole(Role::findOrCreate('super_admin', 'web'));
+        $this->actingAs($admin);
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+        $sheet = AttendanceSheet::build('2026-12');
+
+        foreach (['2026-12-02', '2026-12-04', '2026-12-06', '2026-12-08'] as $date) {   // before / after joining and leaving
+            $listed = collect($sheet['rows'])->filter(fn ($r) => $r['cells'][$date]['code'] !== '')->pluck('employee');
+
+            Livewire::withQueryParams(['date' => $date])->test(DailyAttendance::class)
+                ->assertCanSeeTableRecords($listed)
+                ->assertCountTableRecords($listed->count());
+        }
     }
 }
 ```
@@ -788,6 +784,8 @@ namespace Tests\Feature;
 
 use App\Filament\Pages\AttendanceSheet;
 use App\Filament\Pages\ProductSales;
+use App\Models\DailySummary;
+use App\Models\Employee;
 use App\Models\User;
 use App\Reports\Export;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -798,6 +796,14 @@ use Tests\TestCase;
 class ExportTest extends TestCase
 {
     use RefreshDatabase;
+
+    private function staff(string $role): User
+    {
+        $user = User::create(['name' => $role, 'email' => $role.'@test.local', 'password' => 'x', 'is_active' => true]);
+        $user->assignRole(Role::findOrCreate($role, 'web'));
+
+        return $user;
+    }
 
     private function body(StreamedResponse $response): string
     {
@@ -818,22 +824,30 @@ class ExportTest extends TestCase
         $this->assertStringStartsWith('PK', $this->body($response));   // xlsx = zip
     }
 
-    public function test_pdf_renders(): void
+    public function test_download_through_the_get_route(): void
     {
         $this->travelTo(now()->setDate(2026, 12, 10));
-        $sheet = \App\Reports\AttendanceSheet::build('2026-12');
+        $rahul = Employee::create(['name' => 'Rahul', 'phone' => '9000000001', 'password' => 'x']);
+        DailySummary::create(['employee_id' => $rahul->id, 'date' => '2026-12-01', 'distance_m' => 12500]);
+        $admin = 'http://'.config('app.admin_domain');
+        $url = $admin.'/export/distance?'.http_build_query(['filters' => ['dates' => ['from' => '2026-12-01', 'until' => '2026-12-31']]]);
 
-        $pdf = $this->body(Export::pdf('a.pdf', 'reports.attendance-sheet-pdf',
-            ['sheet' => $sheet, 'legend' => \App\Reports\AttendanceSheet::LEGEND], 'landscape'));
+        $this->get($url)->assertForbidden();                                            // not logged in
+        $this->actingAs($this->staff('website_editor'))->get($url)->assertForbidden();  // no Distance & time permission
 
-        $this->assertStringStartsWith('%PDF', $pdf);
+        $this->actingAs($this->staff('super_admin'));
+        $res = $this->get($url)->assertOk();
+        $this->assertStringContainsString('attachment; filename=distance-', $res->headers->get('Content-Disposition'));
+        $this->assertStringStartsWith('PK', $res->streamedContent());
+
+        $this->get($admin.'/export/attendance?month=2026-12')->assertOk();
+        $this->get($admin.'/export/attendance?month=2026-13')->assertNotFound();
+        $this->get($admin.'/export/nope')->assertNotFound();
     }
 
     public function test_report_pages_follow_role_permissions(): void
     {
-        $editor = User::create(['name' => 'E', 'email' => 'e@test.local', 'password' => 'x', 'is_active' => true]);
-        $editor->assignRole(Role::findOrCreate('website_editor', 'web'));
-        $this->actingAs($editor);
+        $this->actingAs($this->staff('website_editor'));
 
         $this->assertFalse(AttendanceSheet::canAccess());
         $this->assertFalse(ProductSales::canAccess());
@@ -850,7 +864,9 @@ class ExportTest extends TestCase
 | Attendance sheet for the current month | Same status per day as the Daily page for any date you spot-check |
 | A holiday added in Step 11 | Column greyed, everyone shows **O**, not **A** |
 | Employee who checked in on a Sunday | **P** on that Sunday, counted in Present |
-| Attendance PDF | One landscape A4 (or a few pages for many employees), legend and signature lines |
+| Attendance sheet → **Print / Save as PDF** (Chrome: Save as PDF) | Only the sheet: one landscape A4 (or a few pages with the header repeated), title, legend, signature lines; no menu or buttons; readable in dark mode too |
+| Excel on any report with a 200-day date range | Download starts at once (GET link), file opens in Excel |
+| Employee with leave on a working day | **L** in the sheet, counted in Leave, not Absent; Daily page shows "Leave · reason" |
 | Visits: this month, group by Employee | Each group shows visits, orders, deal, paid, pending, average ★ |
 | Sales by product, outcome Order | Products ranked by deal amount; totals match the Visits page for the same dates |
 | Website Editor | No "Reports" menu |
@@ -859,10 +875,10 @@ class ExportTest extends TestCase
 
 ## 15.12 Done when
 
-- [ ] `barryvdh/laravel-dompdf` installed; OpenSpout available; admin theme built
-- [ ] `App\Reports\Export` (xlsx stream + pdf)
-- [ ] Distance & time resource with grouping, totals, Excel; Shield `dailysummary` permissions seeded (Live map access works)
-- [ ] Attendance sheet page: month grid, legend, prev/next, Excel, PDF; link from the Daily page
+- [ ] OpenSpout available (no PDF package); admin theme built
+- [ ] `App\Reports\Export` (xlsx stream) + `ExportController` GET route `/export/{report}` with the page's permission check; all Excel actions are `->url()` links
+- [ ] Excel on the Distance & time resource (built in Step 14.7)
+- [ ] Attendance sheet page: month grid (LT late, L leave), legend, prev/next, Excel, Print / Save as PDF (print CSS, signature lines); same people and days as the Daily page; link from the Daily page
 - [ ] Visits table: grouping, totals, Excel
 - [ ] Sales by product page with filters and Excel
 - [ ] `AttendanceSheetTest`, `ExportTest` and earlier tests pass; manual checks done

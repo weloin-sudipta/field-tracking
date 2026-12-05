@@ -1,6 +1,6 @@
-# Step 8 — Visit Reports (Store → Deal → Proof) + QR Store Review
+# Step 8 — Visit Reports (Store → Deal → Proof)
 
-A field employee visits a store and files a 3-step report. On submit, the app shows a QR code; the store scans it and leaves a star review on a web form. The report names the employee's stop in their activity timeline.
+A field employee visits a store and files a 3-step report. The report names the employee's stop in their activity timeline. (QR store review, §8.6: deferred to Step 16.)
 
 **Prerequisite:** Steps 3–7. Schema for `customers`, `customer_contacts`, `visits`, `visit_items`, `visit_photos`, `store_reviews` is in the Step 3 migration.
 
@@ -27,7 +27,7 @@ Employee opens "New visit"                                   (GPS + time saved =
  │
  └─ SUBMIT  ──► saved on phone (works offline) ──► uploaded when online
                  │                                   (GPS + time saved = visit end)
-                 └─► QR modal: store scans → web form → 1–5 star review + comment
+                 └─► (Step 16, deferred) QR modal: store scans → web form → star review
 ```
 
 `*` = required. Full rules in 8.3.
@@ -47,12 +47,12 @@ Employee opens "New visit"                                   (GPS + time saved =
 | Contact person | Saved on the **store** (reused next visit), linked to the visit |
 | Remarks | Step 1 "Remarks about store" = employee's remarks (per visit, history kept) |
 | Rating (step 3) | Employee's rating of the store, **1–5 whole stars** |
-| Store review | QR → public web form on the website domain, **1–5 whole stars** + comment, one per visit, valid 7 days |
+| Store review | **Deferred to Step 16** (§8.6). Not built in Step 8 |
 | Proof photos | ≥ 1 camera photo required; gallery photos allowed, labelled; max 10 |
 | Offline | Whole report works offline (8.9a): local copy of all stores + products, report queued on phone, uploaded later; same `uuid` = no duplicates |
 | Location check | Submit GPS vs store's saved location; > 100 m (or store radius) → flagged + alert |
 | Activity | Stop containing the visit time is named after the store (Step 6) |
-| Editing after submit | Locked for the employee; admin can view (edit later if needed) |
+| Editing after submit | Uploaded reports are locked for the employee; admin can view (edit later if needed). **Needs fix** (server answered `422`, report not saved): employee can edit every form field — store pick / new-store fields, contact, outcome, deal lines, photos, notes, rating — and resend with the same `uuid`. Visit start/submit time and GPS stay as first captured |
 
 ---
 
@@ -100,7 +100,7 @@ Product picker shows: image(s), name, category, short description, specs, brochu
 
 ### Automatic (no input)
 
-Visit start time + GPS (form opened), submit time + GPS + accuracy, fake-GPS flag, distance from store, photo source/time/GPS, review token.
+Visit start time + GPS (form opened), submit time + GPS + accuracy, fake-GPS flag, distance from store, photo source/time/GPS.
 
 ---
 
@@ -140,6 +140,7 @@ return [
     ],
     'payment_modes' => ['cash' => 'Cash', 'online' => 'Online'],
     'max_photos' => 10,
+    'max_photo_kb' => 1024,      // per photo; see 17 §17.3 limits table
     'far_from_store_m' => 100,   // flag when submitted farther than this (or store radius, whichever is larger)
     'review_valid_days' => 7,
 ];
@@ -149,8 +150,9 @@ Add to `AuthController::profile()` (Step 4):
 
 ```php
 'visit_options' => config('visits'),
-'review_base_url' => rtrim(config('app.url'), '/').'/r/',
 ```
+
+(`review_base_url` comes with the QR review in Step 16.)
 
 ---
 
@@ -274,7 +276,6 @@ Multipart request:
 ```json
 {
   "uuid": "6f1c2a9e-1d2b-4c7a-9a51-0b1e2f3a4b5c",
-  "review_token": "3f9a1c7e5b2d4e6f8a0b1c2d3e4f5a6b",
   "customer_id": null,
   "customer": { "name": "Sharma Traders", "phone": "9811111111", "address": "12 Park Street", "city": "Kolkata", "store_type": "retail" },
   "store_remarks": "Busy corner shop, good footfall",
@@ -288,7 +289,6 @@ Multipart request:
   "payment_mode": "online",
   "follow_up_on": null,
   "not_interested_reason": null,
-  "enquiry_id": null,
   "notes": "Wants delivery on Monday",
   "rating": 4,
   "started_at": 1764835200000,
@@ -305,16 +305,19 @@ Multipart request:
 }
 ```
 
-- `customer_id` **or** `customer` (new store). If a new store's phone already exists, the server uses the existing store (two employees adding the same store offline).
+- `customer_id` **or** `customer` (new store). If a new store's phone already exists, the server uses the existing store (two employees adding the same store offline; `createOrFirst` on the unique phone also covers two uploads at the same moment).
+- Inactive stores / products are **accepted** on upload: `is_active` only hides them from sync and pickers. A report made offline from a cached list must never get stuck in Needs fix.
 - A store created on the phone has no server id until its first visit uploads. **Until then every visit to it sends the full `customer` object** (matched by phone), never a local id.
 - `location_at` / `start.location_at` = time of the GPS fix actually used (indoors the app may only have an older fix). Admin flags fixes older than 10 min.
 - `clock_suspect` = the app detected a phone clock change since its last server sync (8.9a). The server also sets it when `submitted_at` is in the future.
-- `contact_id` **or** `contact`. `contact` is upserted on the store by phone.
+- `contact_id` **or** `contact`. `contact_id` must belong to `customer_id`; with a new store (`customer`) `contact_id` is rejected and `contact` is required. `contact` is upserted on the store by phone.
+- Phones are normalized (digits only, last 10, Step 3 mutator) before matching stores and contacts.
+- Upper bounds: `deal_amount` / `paid_amount` ≤ 9,999,999,999, `quantity` ≤ 99,999,999 (column sizes). `follow_up_on` = `Y-m-d`.
 - Times are epoch ms (GPS time), like location upload.
 - `store_photo` = index in `photos` of the storefront photo (Step 1, new stores only). Saved as the store's photo if it has none.
-- `review_token` = 32 lowercase hex chars generated **on the phone** (UUID without dashes) so the QR works offline.
+- `review_token` (optional, Step 16): 32 lowercase hex chars generated on the phone. Stored if sent; not required in Step 8.
 
-Responses: `201 {id, review_url}` (new), `200 {id, review_url}` (same `uuid` already saved — retry), `422` validation errors.
+Responses: `201 {id}` (new), `200 {id}` (same `uuid` already saved — retry, also when a twin request wins the race), `413` photo over `max_photo_kb` or body over `post_max_size` (app re-compresses and retries, never Needs fix), `422` validation errors. Limits: 17 §17.3 limits table.
 
 `app/Http/Controllers/Api/VisitController.php`:
 
@@ -325,9 +328,11 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
+use App\Models\Employee;
 use App\Models\Product;
 use App\Models\Visit;
 use App\Tracking\DayAnalyzer;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
@@ -352,11 +357,20 @@ class VisitController extends Controller
         $opt = config('visits');
         $files = $request->file('photo_files', []);
 
+        // Too large → 413, not 422: the app re-compresses and retries (employee can't fix it).
+        // Body over post_max_size never gets here: Laravel's ValidatePostSize middleware already answers 413.
+        foreach ($files as $file) {
+            if (in_array($file->getError(), [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
+                || $file->getSize() > $opt['max_photo_kb'] * 1024) {
+                return response()->json(['message' => 'Photo too large', 'max_photo_kb' => $opt['max_photo_kb']], 413);
+            }
+        }
+
         $validator = Validator::make($payload + ['photo_files' => $files], [
             'uuid' => ['required', 'uuid', 'unique:visits,uuid'],
-            'review_token' => ['required', 'regex:/^[a-f0-9]{32}$/', 'unique:visits,review_token'],
+            'review_token' => ['nullable', 'regex:/^[a-f0-9]{32}$/', 'unique:visits,review_token'], // Step 16
 
-            'customer_id' => ['nullable', 'integer', 'required_without:customer', Rule::exists('customers', 'id')->where('is_active', true)],
+            'customer_id' => ['nullable', 'integer', 'required_without:customer', 'exists:customers,id'], // inactive allowed
             'customer' => ['nullable', 'array', 'required_without:customer_id'],
             'customer.name' => ['required_with:customer', 'string', 'max:255'],
             'customer.phone' => ['required_with:customer', 'digits_between:10,15'],
@@ -372,10 +386,11 @@ class VisitController extends Controller
 
             'outcome' => ['required', Rule::in(array_keys($opt['outcomes']))],
             'not_interested_reason' => ['required_if:outcome,not_interested', 'nullable', Rule::in(array_keys($opt['not_interested_reasons']))],
-            'follow_up_on' => ['required_if:outcome,follow_up', 'nullable', 'date'],
-            'enquiry_id' => ['nullable', 'integer', 'exists:enquiries,id'],
+            'follow_up_on' => ['required_if:outcome,follow_up', 'nullable', 'date_format:Y-m-d'],
 
-            'contact_id' => ['nullable', 'integer', 'exists:customer_contacts,id'],
+            'contact_id' => ['nullable', 'integer',
+                Rule::prohibitedIf(empty($payload['customer_id'])),           // new store → send `contact`
+                Rule::exists('customer_contacts', 'id')->where('customer_id', $payload['customer_id'] ?? 0)],
             'contact' => ['nullable', 'array'],
             'contact.name' => ['required_with:contact', 'string', 'max:255'],
             'contact.phone' => ['required_with:contact', 'digits_between:10,15'],
@@ -383,10 +398,10 @@ class VisitController extends Controller
             'contact.designation' => ['nullable', Rule::in(array_keys($opt['designations']))],
 
             'items' => ['nullable', 'array', 'max:50'],
-            'items.*.product_id' => ['required', 'integer', Rule::exists('products', 'id')->where('is_active', true)],
-            'items.*.quantity' => ['nullable', 'numeric', 'min:0'],
-            'items.*.deal_amount' => ['nullable', 'numeric', 'min:0'],
-            'items.*.paid_amount' => ['nullable', 'numeric', 'min:0'],
+            'items.*.product_id' => ['required', 'integer', 'exists:products,id'], // inactive allowed
+            'items.*.quantity' => ['nullable', 'numeric', 'min:0', 'max:99999999'],
+            'items.*.deal_amount' => ['nullable', 'numeric', 'min:0', 'max:9999999999'],
+            'items.*.paid_amount' => ['nullable', 'numeric', 'min:0', 'max:9999999999'],
             'payment_mode' => ['nullable', Rule::in(array_keys($opt['payment_modes']))],
 
             'notes' => ['nullable', 'string', 'max:2000'],
@@ -412,7 +427,7 @@ class VisitController extends Controller
             'photos.*.lng' => ['nullable', 'numeric'],
             'store_photo' => ['nullable', 'integer', 'min:0'],   // index in photos = storefront (new store)
             'photo_files' => ['required', 'array', 'max:'.$opt['max_photos']],
-            'photo_files.*' => ['image', 'mimes:jpeg,png,webp', 'max:5120'],
+            'photo_files.*' => ['image', 'mimes:jpeg,png,webp', 'max:'.$opt['max_photo_kb']],
         ]);
 
         $validator->after(function ($v) use ($payload, $files) {
@@ -436,7 +451,8 @@ class VisitController extends Controller
                 }
             }
 
-            if (in_array($outcome, ['order', 'follow_up'], true) && empty($payload['contact_id']) && empty($payload['contact'])) {
+            $hasContact = ! empty($payload['contact']) || (! empty($payload['contact_id']) && ! empty($payload['customer_id']));
+            if (in_array($outcome, ['order', 'follow_up'], true) && ! $hasContact) {
                 $v->errors()->add('contact', 'Contact person is required.');
             }
 
@@ -451,17 +467,28 @@ class VisitController extends Controller
 
         $data = $validator->validate();
 
-        $visit = DB::transaction(fn () => $this->create($data, $employee));
+        try {
+            $visit = DB::transaction(fn () => $this->create($data, $employee));
+        } catch (UniqueConstraintViolationException $e) {
+            // Twin request with the same uuid committed between our check and insert
+            $existing = Visit::where('uuid', $data['uuid'])->where('employee_id', $employee->id)->first();
+            throw_unless($existing, $e);
 
+            return response()->json($this->result($existing));
+        }
+
+        // Event time = submit time; dedupe per visit (a late upload never merges with another visit's alert)
+        $key = 'visit:'.$visit->id;
         if ($visit->is_mock) {
-            $employee->raiseAlert('mock_location', 'Fake GPS during visit to '.$visit->customer->name);
+            $employee->raiseAlert('mock_location', 'Fake GPS during visit to '.$visit->customer->name,
+                at: $visit->submitted_at, key: $key);
         }
 
         $limit = max($visit->customer->radius_m, $opt['far_from_store_m']);
         if ($visit->distance_from_store_m !== null && $visit->distance_from_store_m > $limit) {
             $employee->raiseAlert('visit_far_from_store',
                 "Visit report for {$visit->customer->name} submitted {$visit->distance_from_store_m} m from the store",
-                ['visit_id' => $visit->id]);
+                ['visit_id' => $visit->id], $visit->submitted_at, $key);
         }
 
         return response()->json($this->result($visit), 201);
@@ -476,8 +503,8 @@ class VisitController extends Controller
         // Store: existing, or new (reuse if the phone already exists)
         $customer = isset($data['customer_id'])
             ? Customer::findOrFail($data['customer_id'])
-            : Customer::firstOrCreate(
-                ['phone' => $data['customer']['phone']],
+            : Customer::createOrFirst( // unique phone: concurrent uploads of the same new store → one row
+                ['phone' => Employee::normalizePhone($data['customer']['phone'])],
                 Arr::except($data['customer'], 'phone') + ['created_by_employee_id' => $employee->id],
             );
 
@@ -496,7 +523,7 @@ class VisitController extends Controller
         $contactId = $data['contact_id'] ?? null;
         if (! empty($data['contact'])) {
             $contactId = $customer->contacts()->updateOrCreate(
-                ['phone' => $data['contact']['phone']],
+                ['phone' => Employee::normalizePhone($data['contact']['phone'])],
                 Arr::except($data['contact'], 'phone'),
             )->id;
         }
@@ -516,11 +543,10 @@ class VisitController extends Controller
 
         $visit = Visit::create([
             'uuid' => $data['uuid'],
-            'review_token' => $data['review_token'],
+            'review_token' => $data['review_token'] ?? null,
             'employee_id' => $employee->id,
             'customer_id' => $customer->id,
             'contact_id' => $contactId,
-            'enquiry_id' => $data['enquiry_id'] ?? null,
             'outcome' => $outcome,
             'not_interested_reason' => $outcome === 'not_interested' ? $data['not_interested_reason'] : null,
             'follow_up_on' => $outcome === 'follow_up' ? $data['follow_up_on'] : null,
@@ -569,10 +595,7 @@ class VisitController extends Controller
 
     private function result(Visit $visit): array
     {
-        return [
-            'id' => $visit->id,
-            'review_url' => rtrim(config('app.url'), '/').'/r/'.$visit->review_token,
-        ];
+        return ['id' => $visit->id];
     }
 }
 ```
@@ -583,7 +606,7 @@ class VisitController extends Controller
 
 ### Routes
 
-`routes/api.php` — inside the `auth:sanctum` group:
+`routes/api.php` — inside the `api.password-changed` group (Step 4):
 
 ```php
 use App\Http\Controllers\Api\CustomerController;
@@ -598,7 +621,9 @@ Route::post('/visits', [VisitController::class, 'store'])->middleware('throttle:
 
 ---
 
-## 8.6 QR store review (public web form)
+## 8.6 QR store review (public web form) — Deferred to Step 16 (decided 2026-12-05)
+
+> **Not built in Step 8.** Design kept for Step 16. No Turnstile keys, routes, controller, view or `StoreReviewTest` in this step. `visits.review_token` (nullable) and `store_reviews` stay in the Step 3 schema.
 
 ### How it works
 
@@ -846,7 +871,7 @@ Colours and radii follow the design tokens (design/07-rules-tokens).
 | Page | Content |
 |---|---|
 | **Customers** (resource) | Table: name, phone, city, type, last visit, visits count. View: details, map pin, **Contacts** relation manager, **Visits** relation manager. Admin can fix location (set lat/lng) and merge-by-hand later if duplicates appear |
-| **Visits** (resource, view-only) | Table: date, employee, store, outcome badge, total / paid / pending, rating ★, store review ★, flags (fake GPS, far from store, GPS fix > 10 min old, clock changed, **uploaded late** = `created_at − submitted_at` > 1 h). Filters: date range, employee, outcome, flagged. View: steps 1–3 data, deal lines, photo gallery (camera/gallery label, time, GPS), mini map with store pin + start/submit points, store review |
+| **Visits** (resource, view-only) | Table: date, employee, store, outcome badge, total / paid / pending, rating ★, store review ★, flags (fake GPS, far from store, GPS fix > 10 min old, clock changed, **uploaded late** = `created_at − submitted_at` > 1 h). Filters: date range, employee, outcome, flagged — name them `dates`, `employee`, `outcome`, `flagged` (15 §15.7 export reads the first three). View: steps 1–3 data, deal lines, photo gallery (camera/gallery label, time, GPS), mini map with store pin + start/submit points, store review |
 
 Permissions: existing `customer` / `visit` resources in the Step 7 role matrix.
 
@@ -854,14 +879,7 @@ Permissions: existing `customer` / `visit` resources in the Step 7 role matrix.
 
 ## 8.8 Hosting limits
 
-Multipart uploads with up to 10 photos (phone compresses to ~300 KB each):
-
-| PHP setting | Minimum |
-|---|---|
-| `upload_max_filesize` | 6M |
-| `post_max_size` | 40M |
-| `max_file_uploads` | 12 |
-| `memory_limit` | 256M |
+Multipart uploads: max 10 photos, max 1024 KB each (phone compresses to ~300 KB). PHP `upload_max_filesize`, `post_max_size`, `max_file_uploads`, `memory_limit`: values in **17 §17.3 limits table** (single source). Over the limit → `413` (app re-compresses and retries).
 
 `php artisan storage:link` (once per server) so `public` disk URLs work.
 
@@ -876,10 +894,10 @@ Multipart uploads with up to 10 photos (phone compresses to ~300 KB each):
 | Visit start | Time + GPS recorded when the form opens |
 | Nearby stores / search | From the **local store copy** (Room), filtered by distance / name / phone on the phone — same result online and offline |
 | Products | `GET /products` cached with thumbnails; refreshed on app start and pull-to-refresh |
-| Photos | System camera (`TakePicture`, Step 10); app stamps **date, time, GPS, store name** onto camera photos; compress to max 1600 px, JPEG 80 %; gallery picks labelled `gallery` |
-| Submit | Generates `uuid` + `review_token`; saves report to Room; WorkManager uploads when online |
-| Upload results | `201/200` → mark synced · `422` → **keep**, mark "Needs fix", notify employee (a report is never silently dropped) · `401` → logout flow · other → retry with backoff |
-| QR modal | Shown immediately after submit (also offline): QR of `review_base_url + review_token`, store name, "Ask the store to scan" + Done. Not shown for `closed` outcome |
+| Photos | System camera (`TakePicture`, Step 10); app stamps **date, time, GPS, store name** onto camera photos; compress to max 1600 px, JPEG 80 %, ≤ 1024 KB each; gallery picks labelled `gallery` |
+| Submit | Generates `uuid`; saves report to Room; WorkManager uploads when online |
+| Upload results | `201/200` → mark synced · `422` → **keep**, mark "Needs fix", notify employee (a report is never silently dropped) · `413` → re-compress photos smaller, retry · `426` → update screen · `403 password_change_required` → change-password screen · `401` → logout flow · other → retry with backoff |
+| QR modal | Deferred to Step 16 (§8.6) |
 | Timeline | Visit shows as "Visit · Sharma Traders" once synced and summarized (late uploads included, Step 6) |
 
 ---
@@ -897,12 +915,12 @@ Multipart uploads with up to 10 photos (phone compresses to ~300 KB each):
 | 7 | Phone clock | App keeps `serverOffset = server_time − deviceTime` and `elapsedRealtime` from the last successful API call. Report times = last server time + elapsed time since then. If device clock jumps vs elapsed time (> 2 min drift) or the phone rebooted without a sync since → use GPS fix time and set `clock_suspect = true` |
 | 8 | Queue | Report + photos saved in app-private storage and Room (`pending`), uploaded by WorkManager with a network constraint; oldest first |
 | 9 | Retry | Same `uuid` → server answers with the existing visit (`200`), never a duplicate |
-| 10 | `422` | Keep report, mark **Needs fix**, notify employee — never delete |
+| 10 | `422` | Keep report, mark **Needs fix**, notify employee — never delete. Editable fields: 8.2 "Editing after submit" |
 | 11 | `401` (token revoked) | Keep pending data; upload after the **same employee** logs in again |
 | 12 | Other employee logs in on the phone | Pending items carry `employee_id`; only uploaded while that employee is logged in; shown as "waiting for previous user" |
 | 13 | Logout with pending data | **Blocked**: "2 visits and 340 location points not uploaded yet. Connect to the internet first." |
 | 14 | Visibility for employee | Persistent banner when anything is pending: "2 visits, 340 points waiting · last sync 14:20"; each report shows Waiting / Uploaded / Needs fix |
-| 15 | QR review offline | QR built on the phone from `review_base_url + review_token` (cached from login); store uses its own internet; review links to the visit when it arrives |
+| 15 | QR review offline | Deferred to Step 16 (§8.6) |
 | 16 | Long offline | Location points older than `max_backlog_days` (7) are dropped by the server; visits have no age limit |
 | 17 | Admin side | Visit shows "Uploaded late" badge; stops renamed on the next summary run after upload (Step 6). Alert "No sync for 24 h on a duty day" → Alerts step |
 
@@ -942,14 +960,13 @@ class VisitApiTest extends TestCase
         Storage::fake('public');
         Sanctum::actingAs(Employee::create(['name' => 'A', 'phone' => '9000000001', 'password' => 'x']));
         $category = ProductCategory::create(['name' => 'General', 'slug' => 'general']);
-        $this->product = Product::create(['product_category_id' => $category->id, 'name' => 'Widget', 'slug' => 'widget', 'price' => 999]);
+        $this->product = Product::create(['product_category_id' => $category->id, 'name' => 'Widget']);
     }
 
     private function payload(array $override = []): array
     {
         return array_replace_recursive([
             'uuid' => (string) Str::uuid(),
-            'review_token' => bin2hex(random_bytes(16)),
             'customer' => ['name' => 'Sharma Traders', 'phone' => '9811111111', 'address' => 'Park Street'],
             'store_remarks' => 'Busy corner shop',
             'outcome' => 'order',
@@ -969,20 +986,28 @@ class VisitApiTest extends TestCase
         ], $override);
     }
 
-    private function send(array $payload, int $files = 1)
+    private function send(array $payload, int $files = 1, int $kb = 0)
     {
         return $this->post('http://'.config('app.api_domain').'/visits', [
             'data' => json_encode($payload),
-            'photo_files' => array_map(fn ($i) => UploadedFile::fake()->image("p$i.jpg"), range(1, $files)),
+            'photo_files' => array_map(fn ($i) => UploadedFile::fake()->image("p$i.jpg")->size($kb ?: 100), range(1, $files)),
         ], ['Accept' => 'application/json']);
+    }
+
+    private function existingStore(array $override = []): array
+    {
+        $store = Customer::create(['name' => 'City Mart', 'phone' => '9833333333']);
+        $payload = $this->payload(['customer_id' => $store->id] + $override);
+        unset($payload['customer']);
+
+        return [$store, $payload];
     }
 
     public function test_order_visit_creates_store_contact_deal_and_photo(): void
     {
         $payload = $this->payload();
 
-        $this->send($payload)->assertCreated()
-            ->assertJsonPath('review_url', rtrim(config('app.url'), '/').'/r/'.$payload['review_token']);
+        $this->send($payload)->assertCreated()->assertJsonStructure(['id']);
 
         $visit = Visit::sole();
         $this->assertSame('Sharma Traders', $visit->customer->name);
@@ -1048,6 +1073,70 @@ class VisitApiTest extends TestCase
         $this->assertTrue(Visit::sole()->clock_suspect);
     }
 
+    public function test_inactive_store_and_product_still_accepted(): void
+    {
+        [$store, $payload] = $this->existingStore();
+        $store->update(['is_active' => false]);
+        $this->product->update(['is_active' => false]);
+
+        $this->send($payload)->assertCreated();
+    }
+
+    public function test_contact_id_must_belong_to_the_store(): void
+    {
+        $other = Customer::create(['name' => 'Other', 'phone' => '9866666666']);
+        $foreign = $other->contacts()->create(['name' => 'X', 'phone' => '9877777777']);
+
+        [, $payload] = $this->existingStore(['contact_id' => $foreign->id]);
+        unset($payload['contact']);
+        $this->send($payload)->assertUnprocessable()->assertJsonValidationErrors('contact_id');
+
+        // New store: contact_id rejected, contact required
+        $new = $this->payload(['contact_id' => $foreign->id]);
+        unset($new['contact']);
+        $this->send($new)->assertUnprocessable()->assertJsonValidationErrors(['contact_id', 'contact']);
+    }
+
+    public function test_amount_bounds_and_follow_up_date_format(): void
+    {
+        $this->send($this->payload(['items' => [['deal_amount' => 1e11, 'paid_amount' => 0]]]))
+            ->assertUnprocessable()->assertJsonValidationErrors('items.0.deal_amount');
+        $this->send($this->payload(['items' => [['quantity' => 1e9]]]))
+            ->assertUnprocessable()->assertJsonValidationErrors('items.0.quantity');
+        $this->send($this->payload(['outcome' => 'follow_up', 'follow_up_on' => '05/12/2026']))
+            ->assertUnprocessable()->assertJsonValidationErrors('follow_up_on');
+    }
+
+    public function test_oversized_photo_returns_413_not_422(): void
+    {
+        $this->send($this->payload(), kb: 1025)->assertStatus(413);
+        $this->assertSame(0, Visit::count());
+    }
+
+    public function test_new_store_phone_matches_existing_store_after_normalizing(): void
+    {
+        Customer::create(['name' => 'Sharma Traders', 'phone' => '9811111111']);
+
+        $this->send($this->payload(['customer' => ['phone' => '919811111111']]))->assertCreated(); // +91 prefix
+
+        $this->assertSame(1, Customer::count());
+    }
+
+    public function test_visit_alerts_dedupe_per_visit_not_per_hour(): void
+    {
+        [, $payload] = $this->existingStore(['is_mock' => true]);
+        $this->send($payload)->assertCreated();
+        $this->send($payload)->assertOk();                                       // retry: no new alert
+        $this->send(['uuid' => (string) Str::uuid()] + $payload)->assertCreated(); // 2nd visit, same hour
+
+        $this->assertEquals(
+            Visit::orderBy('id')->pluck('id')->map(fn ($id) => "visit:$id")->all(),
+            Alert::where('type', 'mock_location')->orderBy('id')->get()->pluck('data.key')->all(),
+        );
+    }
+
+    // uuid race (UniqueConstraintViolationException → 200 existing) needs two DB connections; checked manually, not in SQLite tests.
+
     public function test_store_sync_returns_changes_since_last_sync(): void
     {
         $api = 'http://'.config('app.api_domain');
@@ -1070,7 +1159,7 @@ class VisitApiTest extends TestCase
 }
 ```
 
-### `tests/Feature/StoreReviewTest.php`
+### `tests/Feature/StoreReviewTest.php` — Deferred to Step 16 (not part of Step 8)
 
 ```php
 <?php
@@ -1119,18 +1208,18 @@ class StoreReviewTest extends TestCase
 ```
 
 ```bash
-php artisan test --filter='VisitApiTest|StoreReviewTest'
+php artisan test --filter=VisitApiTest
 ```
 
 ---
 
 ## 8.11 Done when
 
-- [ ] `config/visits.php`; `visit_options` + `review_base_url` in login / `/me`
+- [ ] `config/visits.php`; `visit_options` in login / `/me`
 - [ ] Customer sync, customer show, products, visits endpoints + routes
 - [ ] Offline rules (8.9a) agreed with the Android implementation
-- [ ] Review page works on phone browser; one review per token; expired → 410
+- [ ] Oversized photo → `413`; inactive store/product accepted; `contact_id` scoped to the store
 - [ ] Step 6 recompute names stops from visits ("Visit · Sharma Traders")
 - [ ] Customers + Visits admin pages
-- [ ] PHP upload limits raised on hosting, `storage:link` done
+- [ ] PHP upload limits per 17 §17.3 limits table, `storage:link` done
 - [ ] Tests pass

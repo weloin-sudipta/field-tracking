@@ -33,21 +33,23 @@ Home: [ Check out ]  GPS (no selfie) ──► tracking stops
 | Selfie | **Check-in:** always. **Check-out:** none (`selfie_on_checkout = false`, decided). Set it to `true` to ask for a selfie when the employee taps **Check out**. Front camera, stamped with name, time + GPS. No check-out → automatic check-out at 12 midnight, no selfie | Proof the employee is the one holding the phone. Admin compares with the profile photo |
 | Face match | **None** (admin looks) | Free stack, no biometric processing. On-device face *presence* check (ML Kit) can be added later |
 | Selfie storage | **Private disk**, shown only to logged-in staff with attendance permission | Face photos are personal data; visit photos stay public (Step 8), selfies don't |
-| Selfie retention | Files deleted after 180 days (record kept) | Privacy; same window as location points |
-| Late | Check-in later than `duty_start + 15 min` → "Late 32 min" (counted from `duty_start`) | Common grace rule |
+| Selfie retention | Files deleted after 180 days (record kept) | Privacy (location points: 90 days, Step 5) |
+| Late | Check-in later than `duty_start + 15 min` → "Late 32 min" (counted from `duty_start`). Working days only: never on an off day or leave | Common grace rule |
 | Forgot check-out | Reminder at duty end. At **12 midnight Indian time** the day ends: server writes a check-out at 23:59:59 (`source = auto`), phone stops tracking. Admin sees **Auto check-out**, no worked hours (HR can add the real time) | Day always closes; a late-arriving real check-out (offline phone) still wins over the automatic one |
 | Breaks | Any number, **no time limit**. Type required (Lunch, Tea, Prayer, Personal, Other + note). **Tracking paused** during the break; one GPS point at start and at end. Count + total minutes stored per day | Privacy during personal time; admin still sees where a break started and ended |
 | Forgotten break | "Still on break? Tap to end break" every 30 min. Check-out or 12 midnight ends it automatically | Tracking is off during a break, so a forgotten break costs tracking data |
 | Worked hours | Check-in → check-out **minus all breaks** | Matches the paused tracking |
-| Early check-out | Check-out more than 15 min before duty end → "Early 40 min" | Pairs with Late |
+| Early check-out | Check-out more than 15 min before duty end → "Early 40 min" (working days only) | Pairs with Late |
 | Half day | Worked < 4 h (config `half_day_min`) → status **Half day** | Payroll |
 | Check-in reminder | Duty start + 10 min, not checked in, not an off day → notification "Not checked in yet" (once a day) | Fewer forgotten check-ins |
 | Re-check-in same day | Allowed (checked out by mistake). Day = first check-in → last check-out | Simple, matches how people use it |
-| Off days | Admin **Holiday calendar** (11.6): weekly offs (every Sunday, 2nd + 4th Saturday …), yearly holidays (26 Jan), one-time holidays (Diwali 2026), each with a reason. **No weekly off set → Sunday is off** | Company decides; no code change per year |
+| Off days | Admin **Holiday calendar** (11.6): weekly offs (every Sunday, 2nd + 4th Saturday …), yearly holidays (26 Jan), one-time holidays (Diwali 2026), each with a reason. The migration seeds **every Sunday** as a weekly off. Weekly offs have a start date (`valid_from`), so changing them never rewrites past months | Company decides; no code change per year |
+| Leave | A one-time rule **for one employee** in the same calendar (admin picks the employee) = leave. Status **Leave**, sheet **L**, never Absent, no "not checked in" reminder or alert | No leave requests yet; reuses the calendar rules |
 | Absent | No check-in on a working day | Off days never count as absent |
 | Check-in on an off day | Allowed, flagged "Worked on off day" | Urgent work happens |
 | Visits | Allowed without check-in (Step 10 unchanged). During a break: "End break and start visit?" | A visit has its own GPS + time; a visit is work, not a break |
-| Overnight shifts | Not supported (duty must start and end on the same date) | Not needed now |
+| Overnight shifts | Not supported. Tracking and the day stop at **12 midnight IST** (automatic check-out) even if duty runs past it — accepted | Not needed now; a night shift needs a duty date separate from the calendar date |
+| Tracking start | Only from a user tap (Check in, End break, Resume tracking). The app has **no background-location permission**: after a reboot, app update or the phone killing the service it shows a **"Tap to resume"** notification (Step 9) instead of restarting by itself | Android blocks starting location tracking from the background without that permission; one tap is enough |
 
 ---
 
@@ -62,6 +64,7 @@ php artisan make:migration add_attendance_fields
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
@@ -77,7 +80,7 @@ return new class extends Migration
             $t->dateTime('location_at')->nullable()->after('is_mock');   // time of the GPS fix used
             $t->boolean('clock_suspect')->default(false)->after('location_at');
             $t->unsignedInteger('distance_from_office_m')->nullable()->after('clock_suspect');
-            $t->string('source', 10)->default('app')->after('at');      // app | admin
+            $t->string('source', 10)->default('app')->after('at');      // app | admin | auto (midnight check-out, 11.7)
             $t->string('note')->nullable()->after('source');            // required for admin records
             $t->foreignId('created_by_user_id')->nullable()->after('note')->constrained('users')->nullOnDelete();
         });
@@ -85,9 +88,15 @@ return new class extends Migration
 
     public function down(): void
     {
+        // Rows the Step 3 shape can't hold: breaks, and admin / auto records without a location
+        DB::table('attendances')->whereIn('type', ['break_start', 'break_end'])->orWhereNull('lat')->delete();
+
         Schema::table('attendances', function (Blueprint $t) {
             $t->dropConstrainedForeignId('created_by_user_id');
             $t->dropColumn(['break_type', 'is_mock', 'location_at', 'clock_suspect', 'distance_from_office_m', 'source', 'note']);
+            $t->string('type', 3)->change();
+            $t->decimal('lat', 10, 7)->nullable(false)->change();
+            $t->decimal('lng', 10, 7)->nullable(false)->change();
         });
     }
 };
@@ -211,7 +220,7 @@ public function attendanceToday(): array
         'since' => $checkedIn ? (clone $today)->where('type', 'in')->latest('at')->first(['at'])?->at->getTimestampMs() : null,
         'on_break_since' => $onBreak ? $last->at->getTimestampMs() : null,
         'break_type' => $onBreak ? $last->break_type : null,
-        'off_reason' => WorkCalendar::offReason($now, Holiday::all()), // "Diwali" or null
+        'off_reason' => WorkCalendar::offReason($now, Holiday::all(), $this->id), // "Diwali", a leave reason, or null
     ];
 }
 ```
@@ -318,7 +327,8 @@ class AttendanceController extends Controller
         ]);
 
         if ($attendance->is_mock) {
-            $employee->raiseAlert('mock_location', 'Fake GPS at '.str_replace('_', ' ', $attendance->type));
+            $employee->raiseAlert('mock_location', 'Fake GPS at '.str_replace('_', ' ', $attendance->type),
+                at: $attendance->at);   // event time, not upload time (offline phones upload late)
         }
 
         return response()->json(['id' => $attendance->id], 201);
@@ -326,7 +336,7 @@ class AttendanceController extends Controller
 }
 ```
 
-`routes/api.php` — inside the `auth:sanctum` group:
+`routes/api.php` — inside the `api.password-changed` group (Step 4; it sits in `auth:sanctum` inside the `api.app-version` domain group, so both checks apply):
 
 ```php
 use App\Http\Controllers\Api\AttendanceController;
@@ -359,15 +369,16 @@ final class AttendanceDay
     /**
      * One employee, one local date.
      *
-     * status: working | on_break | present | half_day | auto_checkout | absent | not_yet | off
+     * status: working | on_break | present | half_day | auto_checkout | absent | not_yet | off | leave
      *
      * @param  iterable<object>  $records  objects with ->type, ->at (DateTimeInterface), ->source ('app'|'admin'|'auto'), ->break_type
      * @param  array{late_grace_min:int, early_checkout_grace_min:int, half_day_min:int}  $cfg
      * @param  ?string  $offReason  WorkCalendar::offReason() for $date; null = working day
+     * @param  bool  $leave  the off rule is this employee's leave (WorkCalendar::isLeave())
      */
     public static function summarize(
         string $dutyStart, string $dutyEnd, iterable $records, string $date, string $tz,
-        DateTimeInterface $now, array $cfg, ?string $offReason = null,
+        DateTimeInterface $now, array $cfg, ?string $offReason = null, bool $leave = false,
     ): array {
         $zone = new DateTimeZone($tz);
         $at = fn (string $time) => new DateTimeImmutable("$date $time", $zone);
@@ -409,7 +420,7 @@ final class AttendanceDay
 
         if (! $in) {
             $result['status'] = match (true) {
-                $offReason !== null => 'off',
+                $offReason !== null => $leave ? 'leave' : 'off',
                 $now->getTimestamp() < $start->getTimestamp() + $cfg['late_grace_min'] * 60 => 'not_yet',
                 default => 'absent',
             };
@@ -417,8 +428,9 @@ final class AttendanceDay
             return $result;
         }
 
+        // Late / early only on working days (an off day or leave has no duty hours)
         $late = intdiv($in->at->getTimestamp() - $start->getTimestamp(), 60);
-        if ($late > $cfg['late_grace_min']) {
+        if ($offReason === null && $late > $cfg['late_grace_min']) {
             $result['late_min'] = $late;
         }
 
@@ -453,7 +465,7 @@ final class AttendanceDay
             $result['status'] = $worked < $cfg['half_day_min'] ? 'half_day' : 'present';
 
             $early = intdiv($at($dutyEnd)->getTimestamp() - $out->at->getTimestamp(), 60);
-            if ($early > $cfg['early_checkout_grace_min']) {
+            if ($offReason === null && $early > $cfg['early_checkout_grace_min']) {
                 $result['early_min'] = $early;
             }
         } else {
@@ -476,17 +488,20 @@ final class AttendanceDay
 
 ## 11.6 Holiday calendar (admin)
 
-Admin decides which days are off, month by month. Three kinds of rule, each with a reason:
+Admin decides which days are off with a plain Filament list + form (no month grid in v1). Three kinds of rule, each with a reason, plus leave:
 
 | Kind | Example | Stored |
 |---|---|---|
-| **Weekly off** (permanent) | Every Sunday · 2nd and 4th Saturday | `type = weekly`, `day_of_week`, `weeks` (empty = every week) |
+| **Weekly off** (permanent) | Every Sunday · 2nd and 4th Saturday | `type = weekly`, `day_of_week`, `weeks` (empty = every week), `valid_from` |
 | **Every year** (permanent) | 26 Jan Republic Day · 15 Aug Independence Day | `type = annual`, `date` (only month + day are used) |
 | **One time** | 8 Nov 2026 Diwali · election day | `type = once`, `date` |
+| **Leave** (one employee) | Rahul, 12 Dec 2026, sick | `type = once`, `date`, `employee_id` |
 
-**Default:** while no weekly-off rule exists, **every Sunday is off** ("Weekly off (Sunday, default)"). As soon as admin adds any weekly rule, the rules decide. To keep Sunday off and add 2nd/4th Saturday, add both rules.
+**Seeded:** the migration adds "Weekly off" = every Sunday (`valid_from` 2000-01-01). No hidden default in code.
 
-A date can match several rules; the shown reason is one-time → every year → weekly.
+**Weekly pattern:** all weekly rules with the same `valid_from` form one pattern; for a date, the pattern with the newest `valid_from` on or before it applies. To change weekly offs (e.g. add 2nd/4th Saturday from 1 Jan), add the **whole new pattern** (Sunday + Saturday rules) with that start date. Earlier months keep the old pattern, so past attendance never changes. Weekly rules that have already started can't be edited or deleted.
+
+A date can match several rules; the shown reason is one-time → every year → weekly → leave (a holiday is never counted as leave).
 
 ### Migration
 
@@ -499,6 +514,7 @@ php artisan make:migration create_holidays_table
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
@@ -511,10 +527,16 @@ return new class extends Migration
             $t->unsignedTinyInteger('day_of_week')->nullable();  // weekly: 0 = Sunday … 6 = Saturday
             $t->json('weeks')->nullable();                       // weekly: [2, 4] = 2nd + 4th only; empty = every week
             $t->date('date')->nullable();                        // once: that date · annual: month + day, every year
+            $t->date('valid_from')->nullable();                  // weekly: pattern start date (11.6 "Weekly pattern")
+            $t->foreignId('employee_id')->nullable()->constrained()->cascadeOnDelete(); // set = leave (once rules only)
             $t->string('reason');
             $t->foreignId('created_by_user_id')->nullable()->constrained('users')->nullOnDelete();
             $t->timestamps();
         });
+
+        // Every Sunday off (replaces a hard-coded default)
+        DB::table('holidays')->insert(['type' => 'weekly', 'day_of_week' => 0, 'valid_from' => '2000-01-01',
+            'reason' => 'Weekly off', 'created_at' => now(), 'updated_at' => now()]);
     }
 
     public function down(): void
@@ -543,12 +565,23 @@ class Holiday extends Model
 
     protected function casts(): array
     {
-        return ['date' => 'date', 'weeks' => 'array', 'day_of_week' => 'integer'];
+        return ['date' => 'date', 'valid_from' => 'date', 'weeks' => 'array', 'day_of_week' => 'integer', 'employee_id' => 'integer'];
     }
 
     public function createdBy()
     {
         return $this->belongsTo(User::class, 'created_by_user_id');
+    }
+
+    public function employee()
+    {
+        return $this->belongsTo(Employee::class);
+    }
+
+    /** A weekly rule already in force: changing it would rewrite past attendance. */
+    public function isLocked(): bool
+    {
+        return $this->type === 'weekly' && $this->valid_from->lte(now(config('app.display_timezone'))->startOfDay());
     }
 
     /** "Every Sunday" · "2nd, 4th Saturday" · "26 Jan, every year" · "8 Nov 2026" */
@@ -560,8 +593,8 @@ class Holiday extends Model
                     .' '.self::DAYS[$this->day_of_week]
                 : 'Every '.self::DAYS[$this->day_of_week],
             'annual' => $this->date->format('j M').', every year',
-            default => $this->date->format('j M Y'),
-        };
+            default => $this->date->format('j M Y').($this->employee_id ? ' · leave' : ''),
+        }.($this->type === 'weekly' ? ' · from '.$this->valid_from->format('j M Y') : '');
     }
 }
 ```
@@ -581,48 +614,61 @@ final class WorkCalendar
 {
     /**
      * The rule that makes $date an off day, or null for a working day.
-     * Priority: one time → every year → weekly. No weekly rule at all → Sunday is off (default).
+     * Priority: one time → every year → weekly → leave ($employeeId's own rules; other employees' leave is ignored).
      *
      * @param  DateTimeInterface  $date  in the company time zone
-     * @param  iterable<object>  $rules  Holiday models (or objects with type, day_of_week, weeks, date, reason)
+     * @param  iterable<object>  $rules  Holiday models (or objects with type, day_of_week, weeks, date, valid_from, employee_id, reason)
      */
-    public static function offRule(DateTimeInterface $date, iterable $rules): ?object
+    public static function offRule(DateTimeInterface $date, iterable $rules, ?int $employeeId = null): ?object
     {
-        $once = $annual = $weekly = null;
-        $hasWeekly = false;
+        $once = $annual = $weekly = $leave = null;
+        $day = $date->format('Y-m-d');
         $dow = (int) $date->format('w');                       // 0 = Sunday
         $nth = intdiv((int) $date->format('j') - 1, 7) + 1;    // 1st … 5th of this weekday in the month
 
+        // Weekly pattern in force: the weekly rules with the newest valid_from on or before $date
+        $pattern = null;
         foreach ($rules as $r) {
-            if ($r->type === 'once' && $r->date->format('Y-m-d') === $date->format('Y-m-d')) {
-                $once ??= $r;
-            } elseif ($r->type === 'annual' && $r->date->format('m-d') === $date->format('m-d')) {
-                $annual ??= $r;
-            } elseif ($r->type === 'weekly') {
-                $hasWeekly = true;
-                if ((int) $r->day_of_week === $dow && (empty($r->weeks) || in_array($nth, $r->weeks))) {
-                    $weekly ??= $r;
-                }
+            $from = $r->type === 'weekly' ? $r->valid_from->format('Y-m-d') : null;
+            if ($from !== null && $from <= $day && $from > (string) $pattern) {
+                $pattern = $from;
             }
         }
 
-        if (! $hasWeekly && $dow === 0) {
-            $weekly = (object) ['id' => null, 'type' => 'weekly', 'reason' => 'Weekly off (Sunday, default)'];
+        foreach ($rules as $r) {
+            if (! empty($r->employee_id)) {
+                if ((int) $r->employee_id === $employeeId && $r->date->format('Y-m-d') === $day) {
+                    $leave ??= $r;
+                }
+            } elseif ($r->type === 'once' && $r->date->format('Y-m-d') === $day) {
+                $once ??= $r;
+            } elseif ($r->type === 'annual' && $r->date->format('m-d') === $date->format('m-d')) {
+                $annual ??= $r;
+            } elseif ($r->type === 'weekly' && $r->valid_from->format('Y-m-d') === $pattern
+                && (int) $r->day_of_week === $dow && (empty($r->weeks) || in_array($nth, $r->weeks))) {
+                $weekly ??= $r;
+            }
         }
 
-        return $once ?? $annual ?? $weekly;
+        return $once ?? $annual ?? $weekly ?? $leave;
     }
 
-    public static function offReason(DateTimeInterface $date, iterable $rules): ?string
+    public static function offReason(DateTimeInterface $date, iterable $rules, ?int $employeeId = null): ?string
     {
-        return self::offRule($date, $rules)?->reason;
+        return self::offRule($date, $rules, $employeeId)?->reason;
+    }
+
+    /** Off because of the employee's own leave (status Leave), not a company holiday (status Off). */
+    public static function isLeave(?object $rule): bool
+    {
+        return ! empty($rule?->employee_id);
     }
 }
 ```
 
-Used by the Daily attendance page (status **Off · Diwali**, never Absent), `/me` (`attendance_today.off_reason` → Home card "Today is off · Diwali") and later by alerts and reports.
+Used by the Daily attendance page (status **Off · Diwali** / **Leave · sick**, never Absent), `/me` (`attendance_today.off_reason` → Home card "Today is off · Diwali") and later by alerts and reports. Pass the employee id wherever one employee's day is meant; without it, leave is ignored (company calendar).
 
-> `ponytail:` `Holiday::all()` on each use. A company has tens of rules; cache only if this ever shows up in profiling.
+> `ponytail:` `Holiday::all()` on each use. Company rules are tens of rows; leave adds one row per employee-day (a few thousand a year), so range reports load only the leave inside their range (`Employee::attendanceDays()`, 11.8). Cache only if this ever shows up in profiling.
 
 ### Admin pages
 
@@ -634,15 +680,14 @@ Navigation: label **Holidays**, group **Attendance**. Permissions: `holiday` res
 
 | Page | Route | Content |
 |---|---|---|
-| **Calendar** (index) | `/holidays` | Month grid, off days tinted with their reason. Previous / next month. Click a working day → add holiday (one time, or tick "every year"). Click a one-time / yearly holiday → remove (confirm) |
-| **List** | `/holidays/list` | All rules: reason, kind, when ("2nd, 4th Saturday"), added by. Create / edit / delete — weekly offs are managed here |
+| **List** (index) | `/holidays` | All rules: reason, kind, when (date / weekly pattern + from, e.g. "2nd, 4th Saturday · from 1 Jan 2027"), leave for, added by. Create / edit / delete — holidays, weekly offs and leave are all managed here. Weekly rules already in force: no edit / delete |
+| **Create / Edit** | `/holidays/create`, `/holidays/{id}/edit` | Form below: kind (weekly / every year / one time), day + weeks + from (weekly), date, leave for employee, reason |
 
 `HolidayResource::getPages()`:
 
 ```php
 return [
-    'index' => Pages\HolidayCalendar::route('/'),
-    'list' => Pages\ListHolidays::route('/list'),
+    'index' => Pages\ListHolidays::route('/'),
     'create' => Pages\CreateHoliday::route('/create'),
     'edit' => Pages\EditHoliday::route('/{record}/edit'),
 ];
@@ -671,9 +716,19 @@ CheckboxList::make('weeks')->label('Only these weeks of the month')
     ->options([1 => '1st', 2 => '2nd', 3 => '3rd', 4 => '4th', 5 => '5th'])->columns(5)
     ->helperText('Leave all unticked for every week.')
     ->visible(fn (Get $get) => $get('type') === 'weekly'),
+DatePicker::make('valid_from')->label('From')
+    ->default(now(config('app.display_timezone'))->addDay()->toDateString())
+    ->minDate(now(config('app.display_timezone'))->addDay()->toDateString())   // never rewrites past days
+    ->helperText('The newest weekly pattern started on a day applies. Changing weekly offs = add every weekly rule of the new pattern with the same From date.')
+    ->visible(fn (Get $get) => $get('type') === 'weekly')
+    ->required(fn (Get $get) => $get('type') === 'weekly'),
 DatePicker::make('date')
     ->visible(fn (Get $get) => $get('type') !== 'weekly')
     ->required(fn (Get $get) => $get('type') !== 'weekly'),
+Select::make('employee_id')->label('Leave for employee')
+    ->relationship('employee', 'name')->searchable()->preload()
+    ->helperText('Empty = company holiday. Picked = leave for this employee only.')
+    ->visible(fn (Get $get) => $get('type') === 'once'),
 TextInput::make('reason')->required()->maxLength(255)
     ->placeholder('Weekly off · Republic Day · Diwali'),
 ```
@@ -689,6 +744,16 @@ protected function mutateFormDataBeforeCreate(array $data): array
 }
 ```
 
+`EditHoliday` (direct URL too):
+
+```php
+protected function authorizeAccess(): void
+{
+    parent::authorizeAccess();
+    abort_if($this->getRecord()->isLocked(), 403);   // weekly rule in force: add a new pattern instead
+}
+```
+
 List table:
 
 ```php
@@ -696,157 +761,14 @@ List table:
     TextColumn::make('reason')->searchable(),
     TextColumn::make('type')->badge()->formatStateUsing(fn (string $state) => Holiday::TYPES[$state]),
     TextColumn::make('when')->state(fn (Holiday $h) => $h->describe()),
+    TextColumn::make('employee.name')->label('Leave for')->placeholder('Everyone'),
     TextColumn::make('createdBy.name')->label('Added by')->placeholder('—'),
 ])
 ->defaultSort('type')
-```
-
-### Calendar page
-
-`app/Filament/Resources/Holidays/Pages/HolidayCalendar.php`:
-
-```php
-<?php
-
-namespace App\Filament\Resources\Holidays\Pages;
-
-use App\Filament\Resources\Holidays\HolidayResource;
-use App\Models\Holiday;
-use App\Tracking\WorkCalendar;
-use Filament\Actions\Action;
-use Filament\Forms\Components\TextInput;
-use Filament\Forms\Components\Toggle;
-use Filament\Resources\Pages\Page;
-use Illuminate\Support\Carbon;
-use Livewire\Attributes\Url;
-
-class HolidayCalendar extends Page
-{
-    protected static string $resource = HolidayResource::class;
-
-    protected string $view = 'filament.holidays.calendar';
-
-    #[Url]
-    public ?string $month = null; // Y-m
-
-    public function mount(): void
-    {
-        $this->month ??= now(config('app.display_timezone'))->format('Y-m');
-    }
-
-    public function getTitle(): string
-    {
-        return 'Holidays · '.Carbon::parse($this->month.'-01')->format('F Y');
-    }
-
-    /** Monday-first grid covering the whole month. */
-    public function days(): array
-    {
-        $tz = config('app.display_timezone');
-        $rules = Holiday::all();
-        $first = Carbon::parse($this->month.'-01', $tz);
-        $last = $first->copy()->endOfMonth()->endOfWeek(Carbon::SUNDAY);
-        $today = now($tz)->toDateString();
-
-        $days = [];
-        for ($d = $first->copy()->startOfWeek(Carbon::MONDAY); $d <= $last; $d->addDay()) {
-            $days[] = [
-                'date' => $d->copy(),
-                'in_month' => $d->month === $first->month,
-                'today' => $d->toDateString() === $today,
-                'rule' => WorkCalendar::offRule($d, $rules),
-            ];
-        }
-
-        return $days;
-    }
-
-    protected function getHeaderActions(): array
-    {
-        $shift = fn (int $months) => fn () => $this->month = Carbon::parse($this->month.'-01')->addMonths($months)->format('Y-m');
-
-        return [
-            Action::make('previous')->label('Previous month')->icon('heroicon-o-chevron-left')->color('gray')->action($shift(-1)),
-            Action::make('next')->label('Next month')->icon('heroicon-o-chevron-right')->color('gray')->action($shift(1)),
-            Action::make('list')->label('All rules & weekly offs')->url(HolidayResource::getUrl('list')),
-        ];
-    }
-
-    public function addHolidayAction(): Action
-    {
-        return Action::make('addHoliday')
-            ->modalHeading(fn (array $arguments) => 'Holiday on '.Carbon::parse($arguments['date'])->format('D, j M Y'))
-            ->schema([
-                TextInput::make('reason')->required()->maxLength(255),
-                Toggle::make('every_year')->label('Repeats every year on this date'),
-            ])
-            ->action(function (array $data, array $arguments) {
-                abort_unless(auth()->user()->can('create', Holiday::class), 403);
-
-                Holiday::create([
-                    'type' => $data['every_year'] ? 'annual' : 'once',
-                    'date' => $arguments['date'],
-                    'reason' => $data['reason'],
-                    'created_by_user_id' => auth()->id(),
-                ]);
-            });
-    }
-
-    public function removeHolidayAction(): Action
-    {
-        return Action::make('removeHoliday')
-            ->requiresConfirmation()
-            ->color('danger')
-            ->modalHeading(fn (array $arguments) => 'Remove "'.Holiday::find($arguments['id'])?->reason.'"?')
-            ->action(function (array $arguments) {
-                $holiday = Holiday::findOrFail($arguments['id']);
-                abort_unless(auth()->user()->can('delete', $holiday), 403);
-                $holiday->delete();
-            });
-    }
-}
-```
-
-`resources/views/filament/holidays/calendar.blade.php` (inline styles: Filament only ships the Tailwind classes it uses itself):
-
-```blade
-<x-filament-panels::page>
-    @php($canEdit = auth()->user()->can('create', \App\Models\Holiday::class))
-
-    <div style="display:grid; grid-template-columns:repeat(7, minmax(0, 1fr)); gap:4px;">
-        @foreach (['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as $name)
-            <div style="padding:4px; font-weight:600; text-align:center; font-size:13px;">{{ $name }}</div>
-        @endforeach
-
-        @foreach ($this->days() as $day)
-            @php
-                $rule = $day['rule'];
-                $click = ! $canEdit ? null : match (true) {
-                    $rule === null => "mountAction('addHoliday', { date: '{$day['date']->toDateString()}' })",
-                    in_array($rule->type, ['once', 'annual'], true) => "mountAction('removeHoliday', { id: {$rule->id} })",
-                    default => null, // weekly offs: edit in the list
-                };
-            @endphp
-            <button type="button"
-                    @if ($click) wire:click="{{ $click }}" @else disabled @endif
-                    aria-label="{{ $day['date']->format('l j F') }}: {{ $rule?->reason ?? 'working day' }}"
-                    style="min-height:72px; padding:6px; text-align:left; vertical-align:top; border-radius:8px;
-                           border:1px solid rgba(127,127,127,.3); background:{{ $rule ? 'rgba(220,38,38,.14)' : 'transparent' }};
-                           opacity:{{ $day['in_month'] ? 1 : .4 }}; cursor:{{ $click ? 'pointer' : 'default' }};
-                           {{ $day['today'] ? 'outline:2px solid #7C3AED;' : '' }}">
-                <div style="font-weight:600;">{{ $day['date']->day }}</div>
-                @if ($rule)
-                    <div style="font-size:12px; line-height:1.3;">{{ $rule->reason }}</div>
-                @endif
-            </button>
-        @endforeach
-    </div>
-
-    <p style="font-size:13px;">
-        Click a working day to add a holiday · click a holiday to remove it · weekly offs are changed in “All rules”.
-        With no weekly off saved, every Sunday is off.
-    </p>
-</x-filament-panels::page>
+->recordActions([
+    EditAction::make()->hidden(fn (Holiday $h) => $h->isLocked()),
+    DeleteAction::make()->hidden(fn (Holiday $h) => $h->isLocked()),
+])
 ```
 
 ### Test — `tests/Unit/WorkCalendarTest.php`
@@ -867,26 +789,39 @@ class WorkCalendarTest extends TestCase
         return new DateTimeImmutable($date);
     }
 
-    private function rule(string $type, string $reason, ?int $dow = null, ?array $weeks = null, ?string $date = null): object
+    private function rule(string $type, string $reason, ?int $dow = null, ?array $weeks = null, ?string $date = null,
+        string $from = '2000-01-01', ?int $employee = null): object
     {
-        return (object) ['id' => 1, 'type' => $type, 'reason' => $reason, 'day_of_week' => $dow,
-            'weeks' => $weeks, 'date' => $date ? $this->d($date) : null];
+        return (object) ['id' => 1, 'type' => $type, 'reason' => $reason, 'day_of_week' => $dow, 'weeks' => $weeks,
+            'date' => $date ? $this->d($date) : null, 'valid_from' => $this->d($from), 'employee_id' => $employee];
     }
 
-    public function test_sunday_is_off_by_default(): void
+    public function test_no_rules_no_off_days(): void
     {
-        $this->assertSame('Weekly off (Sunday, default)', WorkCalendar::offReason($this->d('2026-12-06'), []));
-        $this->assertNull(WorkCalendar::offReason($this->d('2026-12-07'), []));   // Monday
+        $this->assertNull(WorkCalendar::offReason($this->d('2026-12-06'), []));   // Sunday: only the seeded rule makes it off
     }
 
-    public function test_weekly_rules_replace_the_default(): void
+    public function test_weekly_rules(): void
     {
-        $rules = [$this->rule('weekly', '2nd/4th Saturday', dow: 6, weeks: [2, 4])];
+        $rules = [$this->rule('weekly', 'Weekly off', dow: 0), $this->rule('weekly', '2nd/4th Saturday', dow: 6, weeks: [2, 4])];
 
         $this->assertSame('2nd/4th Saturday', WorkCalendar::offReason($this->d('2026-12-12'), $rules)); // 2nd Sat
         $this->assertSame('2nd/4th Saturday', WorkCalendar::offReason($this->d('2026-12-26'), $rules)); // 4th Sat
         $this->assertNull(WorkCalendar::offReason($this->d('2026-12-19'), $rules));                     // 3rd Sat
-        $this->assertNull(WorkCalendar::offReason($this->d('2026-12-06'), $rules));                     // Sunday no longer default
+        $this->assertSame('Weekly off', WorkCalendar::offReason($this->d('2026-12-06'), $rules));       // Sunday
+    }
+
+    public function test_new_weekly_pattern_does_not_rewrite_the_past(): void
+    {
+        $rules = [
+            $this->rule('weekly', 'Weekly off', dow: 0),
+            $this->rule('weekly', 'Saturday off', dow: 6, from: '2027-01-01'),   // new pattern from 1 Jan: Saturday only
+        ];
+
+        $this->assertSame('Weekly off', WorkCalendar::offReason($this->d('2026-12-27'), $rules));    // Sunday, old pattern
+        $this->assertNull(WorkCalendar::offReason($this->d('2026-12-26'), $rules));                  // Saturday before the change
+        $this->assertSame('Saturday off', WorkCalendar::offReason($this->d('2027-01-02'), $rules));
+        $this->assertNull(WorkCalendar::offReason($this->d('2027-01-03'), $rules));                  // Sunday no longer in the pattern
     }
 
     public function test_every_year_and_one_time(): void
@@ -900,6 +835,22 @@ class WorkCalendarTest extends TestCase
         $this->assertSame('Republic Day', WorkCalendar::offReason($this->d('2027-01-26'), $rules));
         $this->assertSame('Diwali', WorkCalendar::offReason($this->d('2026-11-08'), $rules)); // a Sunday: one-time reason wins
         $this->assertNull(WorkCalendar::offReason($this->d('2027-11-08'), $rules));
+    }
+
+    public function test_leave_is_per_employee_and_never_beats_a_holiday(): void
+    {
+        $rules = [
+            $this->rule('once', 'Sick', date: '2026-12-04', employee: 7),
+            $this->rule('once', 'Trip', date: '2026-11-08', employee: 7),
+            $this->rule('once', 'Diwali', date: '2026-11-08'),
+        ];
+
+        $sick = WorkCalendar::offRule($this->d('2026-12-04'), $rules, 7);
+        $this->assertSame('Sick', $sick->reason);
+        $this->assertTrue(WorkCalendar::isLeave($sick));
+        $this->assertNull(WorkCalendar::offRule($this->d('2026-12-04'), $rules, 8));    // someone else
+        $this->assertNull(WorkCalendar::offRule($this->d('2026-12-04'), $rules));       // company calendar
+        $this->assertFalse(WorkCalendar::isLeave(WorkCalendar::offRule($this->d('2026-11-08'), $rules, 7)));   // Diwali
     }
 }
 ```
@@ -950,8 +901,10 @@ Artisan::command('attendance:auto-checkout', function () {
     $this->info("{$count} automatic check-outs");
 })->purpose('Close attendance days still open after 12 midnight');
 
-Schedule::command('attendance:auto-checkout')->everyFifteenMinutes()->withoutOverlapping();
+Schedule::command('attendance:auto-checkout')->everyFifteenMinutes()->withoutOverlapping(10);
 ```
+
+`schedule:run` runs due commands one after another. The Step 6 summary / geocoding commands must not hold this (or `alerts:check`, Step 12) back: they run with `->runInBackground()` (or a per-run batch cap), so a slow Nominatim run never delays the midnight check-out. The lock expires after 10 min, so a crashed run never blocks the next ones.
 
 The admin page doesn't depend on this record: `AttendanceDay` already shows **Auto check-out** for any day still open after midnight. The record makes exports and the raw list complete.
 
@@ -990,7 +943,7 @@ Code below uses Filament v4 names (`recordActions`, `->schema()` on actions, non
 
 | Page | Route | Content |
 |---|---|---|
-| **Daily** (resource index) | `/attendances` | One row per active employee for a date: in, out, worked, status badge, late badge, flags. Previous / Today / Next day. Row actions: **Details** (selfies, map links, all records), **Add record** |
+| **Daily** (resource index) | `/attendances` | One row per employee for a date (`Employee::attendanceDays()`, same list as the Step 15 sheet): in, out, worked, status badge, late badge, flags. Previous / Today / Next day. Row actions: **Details** (selfies, map links, all records), **Add record** |
 | **All records** | `/attendances/records` | Raw check-ins/outs: time, employee, type, source, selfie thumbnail, distance from office, flags. Filters: date range, employee, type, source |
 
 `AttendanceResource::getPages()`:
@@ -1027,6 +980,54 @@ Route::domain(config('app.admin_domain'))->group(function () {
 
 The admin panel session cookie is on the same domain, so `auth()->user()` is the logged-in staff member. `can('view')` uses the Shield policy (super admin passes via the Step 7 gate).
 
+### Day summaries (one helper for the Daily page and the Step 15 sheet)
+
+`app/Models/Employee.php` — add. Who is listed and from which day is decided here only, so the Daily page and the monthly sheet can never disagree:
+
+```php
+// use App\Tracking\AttendanceDay; use App\Tracking\WorkCalendar; use Illuminate\Support\Carbon; use Illuminate\Support\Collection;
+
+/**
+ * AttendanceDay summaries for local dates $from … $to (Y-m-d), one query for all employees.
+ * A day belongs to an employee from the day they were added until the day they were deactivated (Step 7
+ * `deactivated_at`); other days and future days → null (blank, not Absent). Same answer for any range.
+ *
+ * @return Collection<int, array{employee: Employee, days: array<string, ?array>}>  keyed by employee id, sorted by name
+ */
+public static function attendanceDays(string $from, string $to): Collection
+{
+    $tz = config('app.display_timezone');
+    $start = Carbon::parse($from, $tz)->startOfDay();
+    $end = Carbon::parse($to, $tz)->addDay()->startOfDay();
+    $now = now();
+    $today = $now->copy()->tz($tz)->toDateString();
+    $holidays = Holiday::whereNull('employee_id')->orWhereBetween('date', [$from, $to])->get();   // company rules + leave in range
+
+    $records = Attendance::where('at', '>=', $start->copy()->utc())->where('at', '<', $end->copy()->utc())
+        ->orderBy('at')->orderBy('id')->get()
+        ->groupBy(fn (Attendance $a) => $a->employee_id.'|'.$a->at->copy()->tz($tz)->toDateString());
+
+    return static::where('is_active', true)->orWhere('deactivated_at', '>=', $start->copy()->utc())->orderBy('name')->get()
+        ->mapWithKeys(function (Employee $e) use ($start, $end, $tz, $now, $today, $holidays, $records) {
+            $joined = $e->created_at->copy()->tz($tz)->toDateString();
+            $left = $e->is_active ? null : $e->deactivated_at?->copy()->tz($tz)->toDateString();
+            $days = [];
+            for ($d = $start->copy(); $d->lt($end); $d->addDay()) {
+                $date = $d->toDateString();
+                if ($date > $today || $date < $joined || ($left && $date > $left)) {
+                    $days[$date] = null;
+                    continue;
+                }
+                $rule = WorkCalendar::offRule($d, $holidays, $e->id);
+                $days[$date] = AttendanceDay::summarize($e->duty_start, $e->duty_end, $records->get("{$e->id}|$date", []),
+                    $date, $tz, $now, config('attendance'), $rule?->reason, WorkCalendar::isLeave($rule));
+            }
+
+            return [$e->id => ['employee' => $e, 'days' => $days]];
+        });
+}
+```
+
 ### Daily page
 
 `app/Filament/Resources/Attendances/Pages/DailyAttendance.php` (folder name may differ by Filament version; keep the generator's):
@@ -1040,7 +1041,6 @@ use App\Filament\Resources\Attendances\AttendanceResource;
 use App\Models\Attendance;
 use App\Models\Employee;
 use App\Models\Holiday;
-use App\Tracking\AttendanceDay;
 use App\Tracking\WorkCalendar;
 use Filament\Actions\Action;
 use Filament\Forms\Components\Select;
@@ -1079,11 +1079,16 @@ class DailyAttendance extends Page implements HasTable
         'absent' => ['Absent', 'danger'],
         'not_yet' => ['Not checked in', 'gray'],
         'off' => ['Off', 'gray'],
+        'leave' => ['Leave', 'gray'],
     ];
 
     public function mount(): void
     {
         $this->date ??= $this->today();
+
+        // ?date= comes from the URL: a real Y-m-d date, not in the future
+        $ok = preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $this->date, $m) === 1 && checkdate((int) $m[2], (int) $m[3], (int) $m[1]);
+        abort_unless($ok && $this->date <= $this->today(), 404);
     }
 
     public function getTitle(): string
@@ -1094,7 +1099,7 @@ class DailyAttendance extends Page implements HasTable
     public function getSubheading(): ?string
     {
         $days = $this->days();
-        $off = $days->first()['off_reason'] ?? null;
+        $off = WorkCalendar::offReason(Carbon::parse($this->date, config('app.display_timezone')), Holiday::all());   // company-wide
 
         return ($off ? "Off day: {$off} · " : '').sprintf('%d present · %d late · %d absent · %d auto check-out',
             $days->whereNotNull('in')->count(),
@@ -1109,7 +1114,7 @@ class DailyAttendance extends Page implements HasTable
         $day = fn (Employee $e) => $this->days()[$e->id];
 
         return $table
-            ->query(Employee::query()->where('is_active', true))
+            ->query(fn () => Employee::query()->whereKey($this->days()->keys()))   // same people as the sheet
             ->defaultSort('name')
             ->paginated(false)
             ->columns([
@@ -1121,8 +1126,8 @@ class DailyAttendance extends Page implements HasTable
                 TextColumn::make('breaks')->state(fn (Employee $e) => ($n = count($day($e)['breaks']))
                     ? "{$n} · {$day($e)['break_min']} min" : null)->placeholder('—'),
                 TextColumn::make('status')->badge()
-                    ->state(fn (Employee $e) => $day($e)['status'] === 'off'
-                        ? 'Off · '.$day($e)['off_reason'] : self::STATUS[$day($e)['status']][0])
+                    ->state(fn (Employee $e) => in_array($day($e)['status'], ['off', 'leave'], true)
+                        ? self::STATUS[$day($e)['status']][0].' · '.$day($e)['off_reason'] : self::STATUS[$day($e)['status']][0])
                     ->color(fn (Employee $e) => self::STATUS[$day($e)['status']][1]),
                 TextColumn::make('timing')->label('')->badge()->color('warning')
                     ->state(fn (Employee $e) => array_values(array_filter([
@@ -1180,25 +1185,12 @@ class DailyAttendance extends Page implements HasTable
         ];
     }
 
-    /** employee_id => AttendanceDay summary for $this->date (one query for all employees) */
+    /** employee_id => AttendanceDay summary for $this->date; employees not yet added that day are left out */
     protected function days(): Collection
     {
-        return $this->cache[$this->date] ??= (function () {
-            $tz = config('app.display_timezone');
-            $from = Carbon::parse($this->date, $tz)->startOfDay();
-            $to = $from->copy()->endOfDay();
-
-            $records = Attendance::whereBetween('at', [$from->copy()->utc(), $to->copy()->utc()])
-                ->get()->groupBy('employee_id');
-            $off = WorkCalendar::offReason($from, Holiday::all());
-
-            return Employee::where('is_active', true)->get()->mapWithKeys(fn (Employee $e) => [
-                $e->id => AttendanceDay::summarize(
-                    $e->duty_start, $e->duty_end, $records->get($e->id, []),
-                    $this->date, $tz, now(), config('attendance'), $off,
-                ),
-            ]);
-        })();
+        return $this->cache[$this->date] ??= Employee::attendanceDays($this->date, $this->date)
+            ->map(fn (array $row) => $row['days'][$this->date])
+            ->filter();
     }
 
     private function flags(array $records): array
@@ -1385,6 +1377,7 @@ data class AttendanceToday(
     val offReason: String? = null,
 )
 
+// Stored as JSON in Room (AttendanceEntity.payloadJson): fields added later get a default (Step 9 stored-JSON rule)
 @Serializable
 data class AttendancePayload(
     val uuid: String, val type: String, val breakType: String?, val note: String?, val at: Long,
@@ -1581,6 +1574,7 @@ suspend fun punch(context: Context, type: String, selfie: Uri? = null, breakType
     val c = context.container
     val employeeId = c.session.employeeId ?: return "Not logged in."
     val profile = c.session.profile.first() ?: return "Not logged in."
+    if (!c.session.consentOk) return "Agree to the privacy notice first."   // TrackingService refuses without it (Step 9)
 
     val cap = capture(context, waitMs = if (type.startsWith("break")) 10_000 else 20_000)
     val fix = cap.fix ?: return "No location. Turn on location (GPS) and try again."
@@ -1653,13 +1647,15 @@ suspend fun punch(context: Context, type: String, selfie: Uri? = null, breakType
         before check-in                           checked in
 ```
 
+Home and every attendance screen sit below the Step 9.15 gates in `MainActivity` (update required → password change → consent); none of them shows before those pass.
+
 | State | Card | Buttons |
 |---|---|---|
 | Not checked in (or check-in from an earlier day) | "Not checked in · Duty 09:00 – 19:00" | **Check in** (filled), New visit |
 | Off day (`attendanceToday.offReason`, from the last `/me`) | "Today is off · Diwali" (neutral); check-in still possible | **Check in** (tonal, not filled), New visit |
 | Checked in, tracking on | "Checked in 09:12 · Tracking on" | New visit (filled), **Start break** (tonal), **Check out** (outlined) |
 | On break | "On break · Lunch · since 13:05 (42 min) · Tracking paused" (neutral) | **End break** (filled), Check out (outlined) |
-| Checked in, tracking off (reinstall, or the phone killed it) | "Checked in 09:12 · Tracking off" (warning) | **Resume tracking**, **Check out** |
+| Checked in, tracking off (reinstall, reboot, app update, or the phone killed it) | "Checked in 09:12 · Tracking off" (warning). The Step 9 "Tap to resume" notification opens this screen | **Resume tracking**, **Check out** |
 | Rejected record (rare) | Error banner: "Check-in at 09:12 was not accepted: {error}" + **Dismiss** | — |
 
 On app open: `checkedInAt != null && !isCheckedIn(session, timeKeeper.now())` → the day ended at midnight → `session.setBreak(null, null)` + `session.setCheckedIn(null)`, Home shows "Not checked in". The server already wrote the automatic check-out; the phone writes nothing.
@@ -1698,7 +1694,8 @@ fun startPunch(type: String, breakType: String? = null, note: String? = null) = 
     }
 }
 
-// Resume tracking (same day only; the service stops again at 12 midnight)
+// Resume tracking (same day only; the service stops again at 12 midnight). User tap → app in foreground → allowed;
+// never started automatically (no background-location permission, 11.1)
 scope.launch {
     c.session.setOnDuty(true)
     TrackingService.start(context)
@@ -1765,15 +1762,13 @@ launch {
 }
 ```
 
-Also in `onStartCommand`, stop when the employee is not checked in (or the day already ended):
+Also in `onStartCommand` (Step 9.11), the employee must be checked in and the day not over — extend `onDuty`:
 
 ```kotlin
-if (c.session.employeeId == null || c.session.token == null || !c.session.onDuty ||
-    !isCheckedIn(c.session, c.timeKeeper.now()) || !hasLocationPermission(this)) {
-    stopSelf()
-    return START_NOT_STICKY
-}
+val onDuty = s.employeeId != null && s.token != null && s.onDuty && s.consentOk && isCheckedIn(s, c.timeKeeper.now())
 ```
+
+The rest stays as in Step 9: permission check first, `startForeground()` in `try/catch`, and `stopAndAskResume()` → "Tap to resume tracking" (never an automatic restart from the background).
 
 Notifications (both on `CHANNEL_DUTY`, open the app):
 
@@ -1848,7 +1843,7 @@ class ReminderWorker(context: Context, params: WorkerParameters) : CoroutineWork
             local.toLocalTime() in from..LocalTime.parse(profile.dutyEnd)
         ) {
             if (profile.attendanceToday.date != today) {   // refresh today's off-day info (offline → keep cached)
-                orNull { c.api.me().body() }?.employee?.let { c.session.saveProfile(it); profile = it }
+                orNull { c.api.me().body() }?.employee?.let { c.applyProfile(it); profile = it }
             }
             val t = profile.attendanceToday
             if (!(t.date == today && (t.offReason != null || t.checkedIn))) {
@@ -1895,15 +1890,18 @@ Remove `startDuty()` / `endDuty()` buttons from Step 9.15; `punch()` does both. 
 
 ### Upload
 
-`attendance/AttendanceUpload.kt` — same pattern as Step 10 visits:
+`attendance/AttendanceUpload.kt` — same pattern as Step 10 visits (returns `true` = try again later, never a worker `Result`):
 
 ```kotlin
 package com.tracker.field.attendance
 
 import android.content.Context
-import androidx.work.ListenableWorker
 import com.tracker.field.container
+import com.tracker.field.data.AppJson
+import com.tracker.field.data.AttendancePayload
+import com.tracker.field.data.orNull
 import com.tracker.field.tracking.TrackingService
+import com.tracker.field.visit.Photos
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -1911,13 +1909,19 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.IOException
 
-/** null = done, carry on; else the worker result. */
-suspend fun uploadAttendance(context: Context, employeeId: Long): ListenableWorker.Result? {
+/** Uploads this employee's pending records, oldest first. true = try again later (network / 408 / 429 / 5xx). */
+suspend fun uploadAttendance(context: Context, employeeId: Long): Boolean {
     val c = context.container
     val dao = c.db.attendance()
+    val shrunk = mutableSetOf<String>()   // uuids already re-compressed after a 413 in this run
 
     while (true) {
-        val row = dao.nextPending(employeeId) ?: return null
+        val row = dao.nextPending(employeeId) ?: return false
+        // Stored JSON from an older app version / corrupt row: never stall the worker (Step 9 stored-JSON rule)
+        if (orNull { AppJson.decodeFromString(AttendancePayload.serializer(), row.payloadJson) } == null) {
+            dao.save(row.copy(status = "rejected", error = "This record could not be read. Tell your manager the time."))
+            continue
+        }
         val file = row.selfieFile?.let { File(selfieDir(context), it) }?.takeIf { it.exists() }
 
         val res = try {
@@ -1926,33 +1930,37 @@ suspend fun uploadAttendance(context: Context, employeeId: Long): ListenableWork
                 file?.let { MultipartBody.Part.createFormData("selfie", it.name, it.asRequestBody("image/jpeg".toMediaType())) },
             )
         } catch (e: IOException) {
-            return ListenableWorker.Result.retry()
+            return true
         }
 
         when {
-            res.isSuccessful -> {
+            res.isSuccessful -> {          // 201 new, 200 same uuid already saved → both success
                 dao.delete(row.uuid)
                 file?.delete()
             }
             res.code() == 401 -> {
                 c.session.clearToken()
                 TrackingService.stop(context)
-                return ListenableWorker.Result.success()
+                return false
             }
-            res.code() == 408 || res.code() == 429 || res.code() >= 500 -> return ListenableWorker.Result.retry()
+            res.code() == 403 || res.code() == 426 -> return false   // password change / app update first (Step 9.5); stays pending
+            res.code() == 413 && file != null && row.uuid !in shrunk -> {   // selfie too big: re-compress once, same row next
+                shrunk += row.uuid
+                Photos.shrink(file)
+            }
+            res.code() == 408 || res.code() == 429 || res.code() >= 500 -> return true
             else -> dao.save(row.copy(status = "rejected", error = "HTTP ${res.code()}")) // shown on Home; never silent
         }
     }
 }
 ```
 
-`UploadWorker.doWork()` — attendance first:
+`UploadWorker.doWork()` (Step 9.12, unique work `"upload"`) — add after `uploadPoints`, before Step 10's `uploadVisits`. Every upload anywhere goes through `UploadWorker.enqueue()`; there is no second worker:
 
 ```kotlin
-uploadAttendance(applicationContext, employeeId)?.let { return it }
-uploadVisits(applicationContext, employeeId)?.let { return it }
-if (c.catalog.syncDue()) c.catalog.syncStores()
-return uploadPoints(c, employeeId)
+if (c.session.token != null) retry = uploadPoints(c, employeeId) || retry              // Step 9: live map first
+if (c.session.token != null) retry = uploadAttendance(applicationContext, employeeId) || retry
+if (c.session.token != null) retry = uploadVisits(applicationContext, employeeId) || retry
 ```
 
 ### Sign out
@@ -1969,9 +1977,9 @@ c.session.setCheckedIn(null)
 
 Signing out while checked in = automatic check-out at 12 midnight. The confirm dialog says so: "You are still checked in. Signing out will not check you out; the day will close automatically at 12 midnight."
 
-### Play disclosure (Step 9.14)
+### Consent text (Step 9.14)
 
-Change "between Start duty and End duty" to "between check-in and check-out (at the latest 12 midnight)". Add lines: "A selfie is taken at check-in and shared with your employer." · "Location is not collected during breaks, except one point when a break starts and ends."
+Change "between Start duty and End duty" to "between check-in and check-out (at the latest 12 midnight)". Add lines: "A selfie is taken at check-in and shared with your employer." · "Location is not collected during breaks, except one point when a break starts and ends." Bump `tracker.privacy_version` (Step 4) so everyone agrees to the new text.
 
 ---
 
@@ -1979,14 +1987,16 @@ Change "between Start duty and End duty" to "between check-in and check-out (at 
 
 | Item | Note |
 |---|---|
-| Leave (requests, approval) | Status "On leave" instead of "Absent" |
+| Leave requests / approval from the app | Leave itself exists (11.6, admin adds it); a request flow would create the same rule |
+| Multi-day leave in one entry | `ponytail:` one leave rule per day today; add `date_to` if HR enters long leaves often |
 | Make a normal off day a working day (e.g. Sunday before a launch) | `type = working` override rule in `holidays` |
-| Different off days per employee / team | `holidays.employee_id` or team id |
+| Different weekly offs per employee / team | `holidays.employee_id` exists (leave); extend it to weekly rules, or a team id |
 | Multiple offices / branches, per-employee office | `offices` table + `employees.office_id` |
 | Face present check | ML Kit face detection on the phone before accepting the selfie |
 | "Not checked in by duty start + 30 min" alert, late alert | Alerts step |
 | Attendance export (monthly sheet) | Step 15 |
 | Overnight shifts | Duty crossing midnight |
+| Holiday month grid (calendar view, click a day to add / remove) | Deferred from v1 (2026-12-05); the List / Create / Edit resource does the same job. Add a custom Filament page reading `WorkCalendar::offRule()` per day if HR asks |
 
 ---
 
@@ -2013,11 +2023,11 @@ class AttendanceDayTest extends TestCase
             'at' => new DateTimeImmutable("2026-12-04 $local", new \DateTimeZone('Asia/Kolkata'))];
     }
 
-    private function day(array $records, string $now = '2026-12-05 10:00', string $date = '2026-12-04', ?string $off = null): array
+    private function day(array $records, string $now = '2026-12-05 10:00', string $date = '2026-12-04', ?string $off = null, bool $leave = false): array
     {
         $tz = new \DateTimeZone('Asia/Kolkata');
 
-        return AttendanceDay::summarize('09:00:00', '19:00:00', $records, $date, 'Asia/Kolkata', new DateTimeImmutable($now, $tz), self::CFG, $off);
+        return AttendanceDay::summarize('09:00:00', '19:00:00', $records, $date, 'Asia/Kolkata', new DateTimeImmutable($now, $tz), self::CFG, $off, $leave);
     }
 
     public function test_present_on_time(): void
@@ -2119,6 +2129,14 @@ class AttendanceDayTest extends TestCase
 
         $this->assertSame('present', $d['status']);
         $this->assertSame('Weekly off', $d['off_reason']);
+        $this->assertNull($d['late_min']);      // no duty hours on an off day
+        $this->assertNull($d['early_min']);
+    }
+
+    public function test_leave(): void
+    {
+        $this->assertSame('leave', $this->day([], off: 'Sick', leave: true)['status']);
+        $this->assertSame('off', $this->day([], off: 'Diwali')['status']);
     }
 }
 ```
@@ -2167,7 +2185,7 @@ class AttendanceApiTest extends TestCase
         return $this->post('http://'.config('app.api_domain').'/attendance', array_filter([
             'data' => json_encode($data),
             'selfie' => $selfie ? UploadedFile::fake()->image('s.jpg') : null,
-        ]), ['Accept' => 'application/json']);
+        ]), ['Accept' => 'application/json', 'X-App-Version' => '12']);   // ≥ tracker.min_app_version (Step 4)
     }
 
     public function test_check_in_stores_private_selfie_and_distance(): void
@@ -2244,8 +2262,85 @@ class AttendanceApiTest extends TestCase
 }
 ```
 
+### `tests/Feature/AttendanceAdminTest.php`
+
+```php
+<?php
+
+namespace Tests\Feature;
+
+use App\Filament\Resources\Holidays\Pages\CreateHoliday;
+use App\Filament\Resources\Holidays\Pages\ListHolidays;
+use App\Models\Employee;
+use App\Models\Holiday;
+use App\Models\User;
+use Filament\Facades\Filament;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Livewire\Livewire;
+use Spatie\Permission\Models\Role;
+use Tests\TestCase;
+
+class AttendanceAdminTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function staff(string $role): User
+    {
+        $user = User::create(['name' => $role, 'email' => $role.'@test.local', 'password' => 'x', 'is_active' => true]);
+        $user->assignRole(Role::findOrCreate($role, 'web'));
+
+        return $user;
+    }
+
+    public function test_selfie_route_needs_attendance_permission(): void
+    {
+        Storage::fake('local');
+        $e = Employee::create(['name' => 'A', 'phone' => '9000000001', 'password' => 'x']);
+        $a = $e->attendances()->create(['uuid' => (string) Str::uuid(), 'type' => 'in', 'at' => now(), 'lat' => 22.57, 'lng' => 88.36,
+            'selfie_path' => UploadedFile::fake()->image('s.jpg')->store('attendance', 'local')]);
+        $url = 'http://'.config('app.admin_domain').'/attendance-selfie/'.$a->id;
+
+        $this->get($url)->assertForbidden();                                            // not logged in
+        $this->actingAs($this->staff('website_editor'))->get($url)->assertForbidden();  // no attendance permission
+        $this->actingAs($this->staff('super_admin'))->get($url)->assertOk();
+    }
+
+    public function test_view_only_staff_cannot_add_or_remove_holidays(): void
+    {
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+        Gate::before(fn ($user, string $ability) => in_array($ability, ['viewAny', 'view'], true) ?: null); // view only (Manager)
+        $this->actingAs($this->staff('viewer'));
+        $christmas = Holiday::create(['type' => 'once', 'date' => '2026-12-25', 'reason' => 'Christmas']);
+
+        Livewire::test(CreateHoliday::class)->assertForbidden();
+        Livewire::test(ListHolidays::class)->callTableAction('delete', $christmas);   // hidden: no-op
+
+        $this->assertSame(2, Holiday::count());   // seeded Sunday + Christmas
+    }
+
+    public function test_leave_is_not_absent_and_only_for_that_employee(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-04 20:00', 'Asia/Kolkata'));   // Friday
+        $rahul = Employee::create(['name' => 'Rahul', 'phone' => '9000000001', 'password' => 'x', 'created_at' => now()->subMonth()]);
+        $priya = Employee::create(['name' => 'Priya', 'phone' => '9000000002', 'password' => 'x', 'created_at' => now()->subMonth()]);
+        Holiday::create(['type' => 'once', 'date' => '2026-12-04', 'employee_id' => $rahul->id, 'reason' => 'Sick']);
+
+        $days = Employee::attendanceDays('2026-12-04', '2026-12-06');
+
+        $this->assertSame(['leave', 'Sick'], [$days[$rahul->id]['days']['2026-12-04']['status'], $days[$rahul->id]['days']['2026-12-04']['off_reason']]);
+        $this->assertSame('absent', $days[$priya->id]['days']['2026-12-04']['status']);
+        $this->assertNull($days[$priya->id]['days']['2026-12-05']);                      // future: blank
+    }
+}
+```
+
 ```bash
-php artisan test --filter='AttendanceDayTest|AttendanceApiTest|WorkCalendarTest'
+php artisan test --filter='AttendanceDayTest|AttendanceApiTest|AttendanceAdminTest|WorkCalendarTest'
 ./gradlew testDebugUnitTest     # + DutyWindowTest
 ```
 
@@ -2260,6 +2355,7 @@ php artisan test --filter='AttendanceDayTest|AttendanceApiTest|WorkCalendarTest'
 | Don't check out | Reminder at duty end; at 12 midnight IST tracking stops + "Day ended" notification; admin shows "Auto check-out 12 AM" (record 23:59:59, source auto); next morning app shows "Not checked in" |
 | Check out offline at 18:30, reconnect next morning | Admin shows Present with Out 18:30 (real check-out wins over the automatic one) |
 | Reinstall while checked in, then Resume tracking | Tracking runs until 12 midnight |
+| Reboot (or update the app) while checked in | No automatic start; "Tap to resume" notification → Home → **Resume tracking** |
 | Start break (Lunch), wait 35 min, end break | No location points during the break; tracking notification gone, back after End break; "Still on break?" after ~30–45 min; admin: "1 · 35 min", worked time reduced |
 | Check out during a break | Break closed at check-out time, status Present |
 | Forget to end a break | Reminders every ~30 min; at 12 midnight break + day closed; admin flag "Break not ended" |
@@ -2268,8 +2364,9 @@ php artisan test --filter='AttendanceDayTest|AttendanceApiTest|WorkCalendarTest'
 | Check out 17:00 (duty to 19:00) after 3 h of work | "Early 120 min", status Half day |
 | Reinstall while checked in, log in | Home shows "Checked in 09:12 · Tracking stopped" + Resume |
 | Check-in 09:40 with duty 09:00 | "Late 40 min" badge |
-| No weekly off configured, open a Sunday on the Daily page | "Off · Weekly off (Sunday, default)", nobody absent |
-| Add "2nd + 4th Saturday" weekly off and "Diwali" one-time | Calendar shows them in red with reasons; Daily page on those dates shows Off; Sunday is now a working day unless a Sunday rule is added |
+| Fresh install, open a Sunday on the Daily page | "Off · Weekly off" (seeded rule), nobody absent |
+| Add a new weekly pattern from next month (Sunday + 2nd/4th Saturday) and "Diwali" one-time | List shows them with reasons and "from" date; Daily page: earlier months unchanged; the started Sunday rule has no Edit / Delete |
+| Add leave for Rahul on a working day | Daily page: Rahul "Leave · reason"; others unchanged; no "Not checked in yet" reminder for Rahul |
 | HR adds a check-out for a forgotten day | Status "Present", flag "Added by admin", note visible in Details |
 | Staff without attendance permission opens a selfie URL | 403 |
 
@@ -2279,7 +2376,7 @@ php artisan test --filter='AttendanceDayTest|AttendanceApiTest|WorkCalendarTest'
 
 - [ ] Migration run; `config/attendance.php` + office in `.env`
 - [ ] `POST /attendance` works (private selfie, idempotent, mock alert); `/me` has `attendance` + `attendance_today`
-- [ ] Holiday calendar: weekly / every-year / one-time rules with reasons; Sunday default when no weekly rule; month view add/remove
+- [ ] Holiday calendar: weekly (seeded Sunday, `valid_from` patterns, started rules locked) / every-year / one-time rules with reasons; per-employee leave; List / Create / Edit resource (no month grid)
 - [ ] Admin Daily page: statuses, late, off days, flags, details with selfies; Add record; All records page
 - [ ] Selfie route returns 403 without permission; selfie cleanup scheduled
 - [ ] App: Check in / Check out replace Start / End duty; office rule works when enabled
@@ -2287,5 +2384,6 @@ php artisan test --filter='AttendanceDayTest|AttendanceApiTest|WorkCalendarTest'
 - [ ] Breaks: type required, tracking paused, count + minutes on the Daily page, worked time excludes breaks, reminders, closed at check-out / midnight
 - [ ] Check-in reminder; Early check-out badge; Half day status
 - [ ] Offline check-in/out uploads in order; rejected records visible on Home
-- [ ] Sign out blocked while attendance is pending; Play disclosure text updated
-- [ ] `AttendanceDayTest`, `WorkCalendarTest`, `AttendanceApiTest`, `DutyWindowTest` pass
+- [ ] Sign out blocked while attendance is pending; consent text (Step 9.14) updated
+- [ ] Tracking starts only from a tap; reboot / update / kill → "Tap to resume" notification; one `UploadWorker`, points first
+- [ ] `AttendanceDayTest`, `WorkCalendarTest`, `AttendanceApiTest`, `AttendanceAdminTest`, `DutyWindowTest` pass

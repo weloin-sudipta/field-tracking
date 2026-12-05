@@ -2,7 +2,7 @@
 
 Project plan and technical specification.
 
-Tracker is an Android app plus a PHP/MySQL backend and admin panel. It tracks how far field employees travel, shows their route on a map, records stops and activity, and collects sales reports. The backend runs on shared hosting.
+Tracker is an Android app plus a PHP/MySQL backend and admin panel. It tracks how far field employees travel, shows their route on a map, records stops and activity, and collects visit reports. The backend runs on shared hosting.
 
 ---
 
@@ -12,18 +12,19 @@ Tracker is an Android app plus a PHP/MySQL backend and admin panel. It tracks ho
 |---|---|---|
 | Android app | **Kotlin (native)** | Most accurate and reliable background GPS. Flutter and React Native background-location plugins are often killed by the OS or drift. |
 | Location | Google **Fused Location Provider** (`PRIORITY_HIGH_ACCURACY`) | Free. Uses the same GNSS chip as native GPS outdoors, plus faster first fix, WiFi/cell fallback indoors, and lower battery use. Fallback: native `LocationManager` GPS on phones without Google Play Services (e.g. Huawei). |
-| Background tracking | **Foreground Service** (`foregroundServiceType="location"`) | Only reliable way to track for a full working day. Shows a permanent notification. |
+| Background tracking | **Foreground Service** (`foregroundServiceType="location"`), started by a tap | Only reliable way to track for a full working day. Shows a permanent notification. No `ACCESS_BACKGROUND_LOCATION`: after reboot / kill / app update a "Tap to resume" notification restarts it. |
 | Activity detection | Google **Activity Recognition API** | Detects STILL, WALKING or IN_VEHICLE. Used for stop detection and to save battery. |
 | Offline storage | **Room** (SQLite) | Points are stored on the phone first, so nothing is lost without network. |
 | Sync | **WorkManager** + Retrofit/OkHttp | Uploads points in batches and retries automatically. |
-| In-app map | Google Maps SDK for Android | Free, unlimited. Vector map with rotate, tilt and 3D buildings. |
-| Push notifications | Firebase Cloud Messaging (FCM) | Free. Used for admin alerts and tasks. |
-| Backend | **PHP 8 + MySQL** (shared hosting) | Laravel (upload `vendor/` if hosting has no Composer) or plain PHP with PDO. |
-| API auth | API token (random string, stored hashed in DB) | Simple. JWT not needed. |
-| Admin panel | PHP + **Google Maps JavaScript API (vector map, Map ID)** | Uber/Ola-style map: rotate, tilt, 3D, custom style, best India road data. Free up to a monthly map-load cap (~10,000/month at time of writing). Fallback: **MapLibre GL JS + OpenFreeMap** (free, unlimited, no key). |
+| In-app map | None in v1 | No Android Maps key needed. |
+| Push notifications | None in v1 (no FCM) | Alerts reach staff via the admin panel + email. Firebase only if Crashlytics is adopted (optional). |
+| Backend | **Laravel + MySQL/MariaDB** (shared hosting) | `vendor/` and assets built by GitHub Actions, deployed over SSH (Step 17). |
+| API auth | Laravel Sanctum token (stored hashed in DB) | Simple. JWT not needed. |
+| Admin panel | Filament + **Google Maps JavaScript API (vector map, Map ID)** | Uber/Ola-style map: rotate, tilt, 3D, custom style, best India road data. Free up to a monthly map-load cap (~10,000/month at time of writing). Fallback: **MapLibre GL JS + OpenFreeMap** (free, unlimited, no key). |
 | Charts | Chart.js | |
-| Reports | PhpSpreadsheet (Excel), Dompdf (PDF) | |
+| Reports | PhpSpreadsheet (Excel); PDF = browser print CSS (no Dompdf) | |
 | Background jobs | cPanel **cron** | Shared hosting cannot run long processes, so cron computes summaries. |
+| Distribution | Sideloaded signed APK (not Play) | Forced update: API returns 426 below `MIN_APP_VERSION`, app opens `APK_URL` (Step 17 §17.8). |
 
 ### Shared hosting limits
 
@@ -72,139 +73,63 @@ If the employee stays within a **75m radius for at least 5 minutes**, that count
 
 ## 3. Features
 
-### Tracking
-- Live location of all employees on the admin map
-- Route playback (path replay with a time slider)
-- Total distance per day, week and month
-- Moving time vs. stopped time vs. idle time
-- Average and top speed
-- First and last location of the day
+The build steps are the feature list: see `docs/INDEX.md` (step → topics, tables, endpoints). Earlier drafts of this section are superseded.
 
-### Stops and activity
-- Number of stops
-- Each stop: place (address), arrival, departure, duration
-- Longest stop
-- Stops at known customers vs. unknown places
-- Hold/idle alert when stopped longer than a set number of minutes
-
-### Attendance
-- Check-in / check-out with selfie and GPS
-- Geofence check-in (allowed only near the office or assigned area)
-- Tracking runs only during duty hours (privacy and Play Store requirement)
-
-### Sales and visits
-- Customer list with latitude/longitude
-- Visit check-in / check-out (auto-detected by geofence)
-- Visit report: order items, amount, notes, photo, signature
-- Daily sales report submission
-- Target vs. achievement
-- Beat plan / route plan assigned by admin
-
-### Alerts
-- GPS turned off
-- Fake GPS detected
-- Low battery
-- Phone offline too long
-- App killed (no points received for N minutes)
-
-### Extras
-- Leave requests
-- Tasks pushed from admin
-- Report export to Excel / PDF
+### Not in v1
+- Tasks pushed from admin, beat / route plans, targets vs. achievement
+- Leave requests (leave = per-employee holiday, Step 11)
+- Separate sales reports / daily sales report (the visit report covers deals, Step 8); signatures
+- Push notifications (FCM), in-app map
+- QR store review and website / enquiries (Step 16, on hold)
+- Play Store release (sideloaded APK in v1), `ACCESS_BACKGROUND_LOCATION`
+- Roads API snap-to-road, WebSockets live map, Kalman filter (only off shared hosting)
 
 ---
 
-## 4. Database Schema (core tables)
+## 4. Database Schema
 
-```sql
-employees(id, name, phone, token_hash, active)
+All tables: Step 3 (`docs/implementation/03-database.md`) plus the later steps listed in `docs/INDEX.md`.
 
-locations(id BIGINT, employee_id, lat DECIMAL(10,7), lng DECIMAL(10,7),
-          accuracy, speed, bearing, activity, battery, is_mock, recorded_at, received_at,
-          INDEX(employee_id, recorded_at))
-
-stops(id, employee_id, lat, lng, address, start_at, end_at, duration_sec, customer_id NULL)
-
-daily_summary(employee_id, date, distance_m, moving_sec, stopped_sec,
-              stop_count, longest_stop_sec, first_at, last_at,
-              PRIMARY KEY(employee_id, date))
-
-attendance(id, employee_id, type ENUM('in','out'), lat, lng, selfie_path, at)
-
-customers(id, name, lat, lng, radius_m)
-
--- employees also gets: color CHAR(7), photo_path
-
-visits(id, employee_id, customer_id, in_at, out_at, notes, photo_path)
-
-sales_reports(id, employee_id, visit_id NULL, amount, items_json, created_at)
-
-alerts(id, employee_id, type, message, at, seen)
-```
-
-**Data volume:** one point every 15 seconds is about 2,000–3,000 rows per employee per day. Archive or delete raw `locations` rows older than 3–6 months; `daily_summary` keeps the totals.
+**Data volume:** one point every 15 seconds is about 2,000–3,000 rows per employee per day. Raw `locations` rows are deleted after **90 days** (`tracker.retention_days`), ≈ 0.65 / 1.6 / 3.2 GB for 20 / 50 / 100 employees at one point per 10 s; `daily_summaries` keeps the totals. Ex-employees purged after `tracker.purge_after_months` (12).
 
 ---
 
 ## 5. API Endpoints
 
-```
-POST /api/login
-POST /api/locations/batch     # array of points, uploaded every 2–5 minutes
-POST /api/attendance
-POST /api/visits
-POST /api/sales-reports
-GET  /api/customers
-GET  /api/tasks
-```
-
-### Cron job (every 5 minutes)
-- Build stops from newly received points
-- Update `daily_summary`
-- Reverse-geocode new stops to addresses (Nominatim allows 1 request/second, so geocode stops only, never every point)
+Per step in `docs/INDEX.md` (*Key code* column). Background work: one cron line every minute runs `php artisan schedule:run` (Step 2 §2.9); summaries, geocoding (Nominatim, stops only, 1 request/second), alerts and pruning are scheduled commands.
 
 ---
 
 ## 6. Android Risks and Requirements
 
 - **Manufacturers kill background apps** (Xiaomi, Oppo, Vivo, Realme, Samsung). The app must guide users to disable battery optimization and allow autostart. Reference: https://dontkillmyapp.com
-- **Permissions:** fine location, then background location ("Allow all the time"), notifications, physical activity.
-- **Play Store policy:** background location requires an in-app prominent disclosure, a declaration form in Play Console, and a demo video. Apps are rejected without these. Not required if the APK is distributed privately inside the company.
-- **Privacy / legal:** track only during duty hours, inform employees clearly, and get written consent.
+- **Permissions:** fine location ("While using the app"), notifications, physical activity. No background location: tracking starts from a tap; after reboot / kill / update the app shows "Tap to resume".
+- **Distribution:** sideloaded APK in v1. Check Google's Android developer verification for sideloaded apps (rollout 2026–27) before each release (Step 17 §17.8). Play later needs a card and the Foreground Service (location) declaration.
+- **Overnight shifts:** tracking stops at midnight IST (auto check-out, Step 11). Accepted.
+- **Privacy / legal:** see §12.
 
 ---
 
 ## 7. Roadmap
 
-| Phase | Scope | Estimate |
-|---|---|---|
-| 1 | Login, attendance, foreground tracking, Room buffer, batch upload, admin map with path, total distance | 3–4 weeks |
-| 2 | Stop detection, daily summary, route playback, activity stats | 2 weeks |
-| 3 | Customers, visits, sales reports, photos | 2–3 weeks |
-| 4 | Alerts, FCM, Excel/PDF export | 2 weeks |
-| 5 | Hardening: manufacturer-specific fixes, Play Store submission | 1–2 weeks |
-
-### Deferred
-- Roads API snap-to-road: add only if filtered paths still look noisy.
-- WebSockets live map and Kalman filter: add only when moving off shared hosting.
+Build order = step numbers in `docs/INDEX.md` (with its *Build order notes*). Deferred items: §3 *Not in v1*.
 
 ---
 
 ## 8. Map Design (Uber/Ola style)
 
-Vector maps on both app and admin panel: smooth zoom, rotate, tilt, 3D buildings, custom colors.
+Google Maps JS map on the admin panel (the app has no map in v1). Spec: `docs/design/03-map.md`.
 
-### Showing each employee differently
-1. **Unique color per employee** (auto-assigned from a palette), used for marker and route line.
-2. **Heading arrow / vehicle marker** rotated by `bearing` (from Fused Location Provider).
-3. **Avatar badge:** photo or initials on the marker, name label when zoomed in.
-4. **Status ring:** green = moving, amber = stopped, grey = offline, red = alert (fake GPS / GPS off).
-5. **Smooth movement:** marker animates between updates over 1–2s instead of jumping.
-6. **Clustering** when zoomed out (nearby employees merge into a count bubble).
-7. **Focus mode:** click employee in sidebar → camera flies to them (zoom 17, tilt 45–60°, rotated to heading); other employees fade, selected route highlighted.
-8. **Follow mode:** camera keeps tracking the selected employee live.
-9. **Route playback:** replay the day's path with a time slider (1×/2×/4×); stops as numbered pins, longest stop highlighted.
-10. **Clean map style:** muted colors, hidden POI clutter, light and dark themes.
+### v1: showing each employee differently
+1. **Unique color per employee** (auto-assigned from a palette), used for avatar and route line.
+2. **Avatar badge:** photo or initials on the marker, name + age label ("Rahul · 2 min").
+3. **Status ring:** green = moving, amber = stopped, grey = offline, red = alert (fake GPS / GPS off).
+4. **Static markers:** marker jumps to the new position on each poll.
+5. **Selection panel:** click employee/marker → camera pans to them, panel shows status, age, today's numbers; their route drawn as a polyline.
+6. **Route playback:** replay the day's path with a time slider (1×/2×/4×); stops as numbered pins, longest stop highlighted.
+7. **Clean map style:** one light style, muted colors, hidden POI clutter. Layers minimal (map type, customers, name labels).
+
+**Not in v1** (data arrives in ~3-min batches, so animation would show nothing real): marker glide, heading-arrow rotation, live pulse, focus mode (tilt / 3D buildings), follow mode, dark map style, clustering (≤ 100 markers).
 
 Live updates use polling (every 30–60s). Marker updates do not count as new map loads; only page loads count toward the Google free cap.
 
@@ -216,13 +141,14 @@ Live updates use polling (every 30–60s). Marker updates do not count as new ma
 |---|---|
 | Fused Location Provider, Activity Recognition, `LocationManager` | Free |
 | Room, WorkManager, Retrofit | Free (open source) |
-| Firebase Cloud Messaging | Free |
-| Google Maps SDK for Android | Free (API key + billing-enabled Google Cloud account required) |
+| Firebase Crashlytics (optional) | Free |
 | Google Maps JavaScript API (admin) | Free up to monthly cap (~10,000 map loads at time of writing); expected admin use ~7,500/month for 5 admins |
 | MapLibre + OpenFreeMap (fallback) | Free |
 | Nominatim reverse geocoding | Free (1 request/second) |
 | PHP + MySQL | Existing shared hosting |
-| Google Play Console | $25 one-time (skip if APK is distributed privately) |
+| Google Play Console | Not in v1 (sideloaded APK); $25 one-time + card later |
+| Monitoring (healthchecks.io, UptimeRobot) | Free, no card |
+| Off-site backups (company Google Drive / OneDrive + rclone) | Free tier |
 | Mobile data per employee | ~1–3 MB/day |
 
 **Avoid unless needed:** Google Geocoding API and Roads API (paid beyond free limits). Google pricing changes over time; check the current pricing page before launch.
@@ -235,7 +161,7 @@ One **Laravel** backend, one MySQL database, three subdomains (all pointing to t
 
 ```
 example.com        → public company website (product catalog, enquiry form; Blade + Tailwind for SEO)
-admin.example.com  → single admin panel (tracking, employees, products, enquiries)
+admin.example.com  → single admin panel (tracking, employees, products; enquiries in Step 16)
 api.example.com    → Android app API
 ```
 
@@ -245,7 +171,7 @@ Why together: website enquiry → lead → assigned to field employee → tracke
 
 - **Employee Android app**: employees only. Contains tracking, attendance, visits, reports.
 - **Admin**: responsive web panel at `admin.example.com`, installable on phones as a **PWA** (add to home screen).
-- No admin login inside the employee app: admins don't need background location, the Play Store location declaration stays simple, and admin features ship without app updates.
+- No admin login inside the employee app: admins need no location permission at all, and admin features ship without app updates.
 - **Decided: PWA only**, no native admin/manager app. Setup: `docs/implementation/13-admin-pwa.md`.
 
 ### Project layout
@@ -269,6 +195,39 @@ tracker/
 
 - 3-step report: **Store** (name + phone required; nearby/search first to avoid duplicates) → **Deal** (outcome: order / follow-up / not interested / shop closed; several products with deal + paid amount, no price shown; cash/online mode; contact person) → **Proof** (≥ 1 camera photo, notes, 1–5 star rating).
 - Works offline; GPS + time captured at form open and submit; flagged if submitted > 100 m from the store.
-- After submit the app shows a **QR**; the store scans it and leaves a 1–5 star review on the website (one per visit, 7 days).
+- QR store review (store scans a QR, leaves a 1–5 star review on the website): **deferred to Step 16**.
 - Submitted reports name the employee's stop in their activity timeline.
 - No payment-collection feature. Details: `docs/implementation/08-visit-reports.md`.
+
+---
+
+## 11. Decisions 2026-12-05
+
+- App drops `ACCESS_BACKGROUND_LOCATION`: tracking starts from a tap; after reboot / kill / update a "Tap to resume" notification.
+- v1 distribution: sideloaded APK, not Play. Forced update via `MIN_APP_VERSION` (default 0 = off, 1 at first release) + `APK_URL`; API answers 426 below it. Check Android developer verification (2026–27 rollout) before release. Play later (needs a card), then the Foreground Service (location) declaration.
+- QR store review deferred to Step 16 → no Turnstile keys in v1.
+- Leave = per-employee holiday (Step 11).
+- Location retention 90 days (`tracker.retention_days`).
+- Overnight shifts: tracking stops at midnight IST. Accepted.
+- Privacy: notice at website `/privacy`; consent stored server-side (`consent_version`, `consented_at`); off-duty markers hidden on the map; ex-employee data purged 12 months after deactivation (`tracker:purge-employee`). See §12.
+- No Android Maps key, no FCM in v1. Google Maps (admin) stays; key optional until a card exists.
+
+---
+
+## 12. Data & privacy (DPDP Act 2023)
+
+Field employees are data principals; the company is the data fiduciary. **Confirm with counsel before go-live.**
+
+- **Notice:** plain-language privacy notice at `https://<domain>/privacy` (what is collected, why, how long, who sees it, whom to contact).
+- **Consent:** the app shows the notice before first tracking; acceptance stored server-side on the employee (`consent_version`, `consented_at`). Notice changes bump `PRIVACY_VERSION` → asked again (Step 4).
+- **Purpose limit:** tracking only on duty (check-in → check-out, stops at midnight IST); off-duty markers are hidden on the live map.
+- **Erasure:** `tracker:purge-employee` deletes an ex-employee's personal data 12 months after deactivation (summaries without identity may stay for reports).
+
+| Data | Kept | How |
+|---|---|---|
+| Raw `locations` | 90 days | `model:prune`, `tracker.retention_days` |
+| Selfies | Per existing prune (180 days, `attendance.selfie_retention_days`) | Step 11 |
+| Alerts | Per existing prune (180 days, `alerts.retention_days`) | Step 12 |
+| Visit photos | While the visit report exists; purged with the employee | Step 8 |
+| Everything about a deactivated employee | 12 months after deactivation | `tracker:purge-employee` |
+| Backups | DB 7 days, `locations` day files 90 days, deleted photos 30 days | Step 17 §17.10 |

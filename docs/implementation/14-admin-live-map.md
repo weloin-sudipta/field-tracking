@@ -12,18 +12,18 @@ Implements PLAN §3 "Tracking" + §8 "Map design" and design `03-map.md` (adapte
 
 | Topic | Choice | Why |
 |---|---|---|
-| Page | One Filament page `LiveMap` (`/map`), first item in the menu | Managers open the panel to see the map |
-| Map | Google Maps JavaScript API, vector map with **Map ID**, `AdvancedMarkerElement` | PLAN §1: smooth rotate/tilt, best India road data. HTML markers = avatar + status ring in plain CSS |
+| Page | One Filament page `LiveMap` (`/map`), second in the menu, right below **Dashboard**, which stays the panel's landing page | Every page open is a billed Google map load; a map as landing page would bill every login and every PWA launch |
+| Map | Google Maps JavaScript API, vector map with **Map ID**, `AdvancedMarkerElement` | PLAN §1: best India road data; Map ID is required by `AdvancedMarkerElement`. HTML markers = avatar + status ring in plain CSS |
 | Data | Livewire methods `positions()`, `dayRoute()`, `customers()` called from JavaScript (`$wire`), `#[Renderless]` | No extra API routes, panel login + permissions apply as-is |
-| Refresh | Poll `positions()` every **30 s** | PLAN §1: no WebSockets on shared hosting. Polls are not map loads (no Google cost) |
+| Refresh | Poll `positions()` every **30 s**, paused while the tab is hidden; the selected employee's route every **3 min** | PLAN §1: no WebSockets on shared hosting. Polls are not map loads (no Google cost); a background tab costs nothing |
 | Status | Computed **on the server** (`App\Tracking\LiveStatus`), page only draws it | Design A4: one source of truth, testable |
 | Moving vs stopped | `last_speed ≥ 1 m/s` (3.6 km/h) | Last GPS speed is good enough for a 30 s map; the stop name/duration comes from Step 6 stops |
-| Freshness | Age of the last point: ≤ 5 min fresh, 5–15 delayed, > 15 offline | Design 03-map §3.2. Stationary phones still send a point every 2 min (Step 9), so a quiet phone means a real problem |
+| Freshness | Age of the last point: ≤ 5 min fresh, 5–15 delayed, > 15 stale → **No location**. **Offline** only means Step 12's rule (active `offline` alert: no contact from the phone for 30 min) | Design 03-map §3.2. One meaning of "offline" across map, alerts and bell. Stationary phones still send a point every 2 min (Step 9), so a quiet phone means a real problem |
 | Route | Same jump filter as the distance (Step 6 `DayAnalyzer`), fake-GPS points never drawn | The line matches the kilometres shown |
 | Playback | Ghost marker moves along the route, **1× = 5 min of the day per second** (8-hour day ≈ 1.5 min at 1×) | Real-time replay is useless; 4× gives a 25-second overview |
-| Clustering | `@googlemaps/markerclusterer` (CDN, pinned version), only below zoom 12 | Design 03-map §4.2 |
-| Who can open it | Roles with **Daily summaries → view** (Super Admin, Manager, HR in the Step 7 matrix) | Same people who already see tracking numbers. Change in the Roles page |
-| Not on the map | Off-duty employees with no position today | No tracking outside duty (privacy); they stay in the list as "Not checked in" |
+| Clustering, animation | None in v1: static markers (jump to the new point each poll), no clustering, no glide / heading arrow / tilt / follow mode | ≤ 100 employees fit on screen as dots below zoom 13. See 14.8 |
+| Who can open it | Roles with **Daily summaries → view** (Super Admin, Manager, HR in the Step 7 matrix); the policy comes from `DailySummaryResource` (14.7) | Same people who already see tracking numbers. Change in the Roles page |
+| Not on the map | Everyone off duty: not checked in, checked out, or the day closed at midnight. No marker and no last position, even from earlier today | Privacy: tracking data is for duty time only. They stay in the list as "Not checked in" / "Off duty" |
 | Fallback | **Key / Map ID empty** (no Google billing yet): Google is never loaded, panel "Map not set up yet", list, tiles, filters, details keep working. **Google fails** (bad key, quota): panel "Map unavailable", same behaviour | Design 03-map §10: never a blank screen. Only the map drawing depends on Google; tracking, attendance, alerts, reports and the Android app never do. Add the key later in `.env` + `php artisan optimize`, nothing else changes. MapLibre + OpenFreeMap swap if a card is never available (PLAN §1) |
 
 ---
@@ -60,9 +60,9 @@ Both are **optional**. Leave them empty until Google billing is set up: the page
 ],
 ```
 
-Map style (Google Cloud → Map Styles): create a light and a dark style for the Map ID (muted colours, POI clutter hidden, PLAN §8.10). The page picks light/dark from the Filament theme.
+Map style (Google Cloud → Map Styles): one light style for the Map ID (muted colours, POI clutter hidden, PLAN §8.10). Same map in Filament dark mode (only the panel and marker colours change).
 
-The key is visible in the page source; that's normal for Maps JS. The **referrer restriction** is what protects it. Also set a daily quota cap in Google Cloud so a leaked key can't cost money.
+The key is visible in the page source; that's normal for Maps JS. The **referrer restriction** is what protects it. Also set a daily quota cap in Google Cloud (Maps JavaScript API → Quotas → map loads per day) so a leaked key can't cost money. Size it from expected opens: managers × opens per day × ~1.5 (reloads), e.g. 5 × 20 × 1.5 = 150/day. The free Dynamic Maps allowance is ~10,000 loads a month (≈ 330 a day), so a cap around 300/day stays free with headroom; raise it only if the "Map unavailable" panel shows up in normal use.
 
 ---
 
@@ -136,13 +136,13 @@ use DateTimeZone;
 /**
  * Map status of one employee right now (design 03-map §3, §9).
  *
- * status: moving | stopped | offline | waiting | on_break | off_duty
- * fresh:  fresh | delayed | offline | null (not working → not tracked)
+ * status: moving | stopped | offline | no_location | waiting | on_break | off_duty
+ * fresh:  fresh | delayed | stale | null (not working → not tracked)
  * badge:  highest critical alert type, or null
  */
 final class LiveStatus
 {
-    /** Red badge, highest first (design 03-map §9 priority). */
+    /** Red badge = the Critical alerts of Step 12.1 (fake GPS today + active state ones), highest first (design 03-map §9). */
     public const BADGE = ['mock_location', 'permission_removed', 'gps_off', 'tracking_stopped'];
 
     /**
@@ -165,13 +165,10 @@ final class LiveStatus
 
         $type = $punch?->type;
 
-        // Not working: tracking is off on purpose, so no freshness and no alert badge
+        // Not working: tracking is off on purpose, so no freshness, no alert badge and no position (privacy)
         if ($type === null || $type === 'out') {
-            $out['label'] = match (true) {
-                $type === 'out' => 'Checked out · '.$hm($punch->at),
-                $lastSeen !== null => 'Off duty · last seen '.$hm($lastSeen),
-                default => 'Not checked in',
-            };
+            $out['label'] = $type === 'out' || $lastSeen !== null ? 'Off duty' : 'Not checked in';
+            $out['age_min'] = null;
 
             return $out;
         }
@@ -194,13 +191,16 @@ final class LiveStatus
         // Working (in / break_end). Age counts from the last point, or from the punch if there is none since
         $ref = $lastSeen && $lastSeen > $punch->at ? $lastSeen : $punch->at;
         $age = $min($ref);
-        $out['fresh'] = $age <= $cfg['fresh_min'] ? 'fresh' : ($age <= $cfg['offline_min'] ? 'delayed' : 'offline');
+        $out['fresh'] = $age <= $cfg['fresh_min'] ? 'fresh' : ($age <= $cfg['offline_min'] ? 'delayed' : 'stale');
 
-        if ($out['fresh'] === 'offline') {
+        if (isset($alerts['offline'])) {                // Step 12 rule: no contact from the phone for 30 min
             $out['status'] = 'offline';
+            $out['label'] = 'Offline · since '.$hm($alerts['offline']);
+        } elseif ($out['fresh'] === 'stale') {          // phone may be in contact, but no new point
+            $out['status'] = 'no_location';
             $out['label'] = $lastSeen
-                ? 'Offline · last seen '.$min($lastSeen).' min ago'
-                : 'Offline · no location since '.$hm($punch->at);
+                ? 'No location · last point '.$min($lastSeen).' min ago'
+                : 'No location since '.$hm($punch->at);
         } elseif (! $lastSeen) {
             $out['status'] = 'waiting';
             $out['label'] = 'Checked in · waiting for location';
@@ -215,7 +215,7 @@ final class LiveStatus
         }
 
         // Speed and stop time are only true for fresh data (design 03-map §3.2)
-        if ($out['fresh'] === 'delayed') {
+        if ($out['fresh'] === 'delayed' && $out['status'] !== 'offline') {
             $out['label'] = "Delayed · last update {$age} min ago";
         }
 
@@ -263,7 +263,7 @@ class LiveMap extends Page
 
     protected static ?string $slug = 'map';
 
-    protected static ?int $navigationSort = -2;     // above Dashboard
+    protected static ?int $navigationSort = -1;     // right below Dashboard, which stays the landing page (14.1)
 
     protected Width|string|null $maxContentWidth = Width::Full;
 
@@ -327,7 +327,7 @@ class LiveMap extends Page
                 $summary = $summaries->get($e->id);
                 $words = preg_split('/\s+/', trim($e->name));
 
-                return LiveStatus::of(
+                $status = LiveStatus::of(
                     punch: $punches->get($e->id)?->last(),
                     lastSeen: $lastSeen,
                     speed: $e->last_speed,
@@ -336,15 +336,17 @@ class LiveMap extends Page
                     now: $now,
                     cfg: $cfg,
                     tz: $tz,
-                ) + [
+                );
+                $show = $lastSeen && $status['status'] !== 'off_duty';   // off duty: list row only, no marker (privacy)
+
+                return $status + [
                     'id' => $e->id,
                     'name' => $e->name,
                     'initials' => mb_strtoupper(mb_substr($words[0], 0, 1).(count($words) > 1 ? mb_substr(end($words), 0, 1) : '')),
                     'color' => $e->color,
                     'phone' => $e->phone,
-                    'lat' => $lastSeen ? (float) $e->last_lat : null,
-                    'lng' => $lastSeen ? (float) $e->last_lng : null,
-                    'bearing' => $e->last_bearing,
+                    'lat' => $show ? (float) $e->last_lat : null,
+                    'lng' => $show ? (float) $e->last_lng : null,
                     'battery' => $e->last_battery,
                     'km' => round(($summary?->distance_m ?? 0) / 1000, 1),
                     'stops' => $summary?->stop_count ?? 0,
@@ -436,9 +438,9 @@ class LiveMap extends Page
 
 > Filament v3: `protected static string $view`, `protected static ?string $navigationIcon`, `protected ?string $maxContentWidth = 'full'` (or `MaxWidth::Full`).
 
-> `ponytail:` `positions()` is 6 queries for all employees, every 30 s per open map tab. Fine for hundreds of employees and a few managers. `customers()` draws every store as a marker. Cluster them too if it passes ~1,000.
+> `ponytail:` `positions()` is 6 queries for all employees, every 30 s per open map tab. Fine for hundreds of employees and a few managers. `customers()` draws every store as a marker. Add clustering (14.8) if it passes ~1,000.
 
-`DailySummary` must have a policy for `canAccess()`. Shield generates it with the **Distance & time** resource (`DailySummaryResource`, Step 15.5). Build that resource first (it's small), then `php artisan shield:generate --all` + `db:seed --class=RoleSeeder`.
+`DailySummary` must have a policy for `canAccess()`. Shield generates it with the **Distance & time** resource (`DailySummaryResource`, 14.7). Build that resource first (it's small), then `php artisan shield:generate --all` + `db:seed --class=RoleSeeder`.
 
 ---
 
@@ -475,14 +477,11 @@ class LiveMap extends Page
     .lm-mk.sel { transform:translateY(50%) scale(1.22); }
     .lm-av { position:absolute; inset:3px; border-radius:50%; background:var(--id); color:#fff; border:2px solid #fff;
              outline:3px solid var(--ring); display:grid; place-items:center; font:600 13px/1 system-ui, sans-serif; }
-    .lm-moving { --ring:var(--moving); }  .lm-stopped { --ring:var(--stopped); }  .lm-offline { --ring:var(--offline); }
-    .lm-offline .lm-av { outline-style:dashed; filter:saturate(.4); }
+    .lm-moving { --ring:var(--moving); }  .lm-stopped { --ring:var(--stopped); }  .lm-offline, .lm-no_location { --ring:var(--offline); }
+    .lm-offline .lm-av, .lm-no_location .lm-av { outline-style:dashed; filter:saturate(.4); }
     .lm-off_duty, .lm-on_break { opacity:.5; }
     .lm-off_duty .lm-av, .lm-on_break .lm-av { outline:1.5px solid var(--off); }
     .lm-mk.sel .lm-av { box-shadow:0 0 0 6px var(--sel), 0 0 0 14px rgba(167,139,250,.3); }
-    .lm-arrow { display:none; position:absolute; left:18px; top:19px; width:0; height:0;
-                border-left:5px solid transparent; border-right:5px solid transparent; border-bottom:8px solid var(--moving); }
-    .lm-moving.fresh .lm-arrow { display:block; }      /* heading only when moving + fresh (MUST) */
     .lm-badge { display:none; position:absolute; right:-2px; top:-2px; width:14px; height:14px; border-radius:50%;
                 border:1.5px solid #fff; color:#fff; font:700 9px/11px system-ui; text-align:center; }
     .lm-mk.alert .lm-badge { display:block; background:var(--alert); }
@@ -494,12 +493,8 @@ class LiveMap extends Page
     /* Zoom < 13: 14px status dot */
     .lm-z-low .lm-mk:not(.sel) { width:14px; height:14px; }
     .lm-z-low .lm-mk:not(.sel) .lm-av { inset:0; font-size:0; background:var(--ring); outline:none; }
-    .lm-z-low .lm-mk:not(.sel) :is(.lm-arrow, .lm-badge, .lm-name) { display:none; }
+    .lm-z-low .lm-mk:not(.sel) :is(.lm-badge, .lm-name) { display:none; }
 
-    .lm-cl { transform:translateY(50%); min-width:40px; padding:6px 8px 4px; border-radius:999px; background:#111827; color:#fff;
-             text-align:center; font:600 13px/1 system-ui; }
-    .dark .lm-cl { background:#F3F4F6; color:#111827; }
-    .lm-cl i { display:block; height:3px; margin-top:4px; border-radius:2px; }
     .lm-stop { transform:translateY(50%); width:24px; height:24px; border-radius:50%; background:var(--stopped); color:#3D2A06;
                border:2px solid #fff; display:grid; place-items:center; font:700 11px/1 system-ui; }
     .lm-stop.longest { outline:2px solid var(--sel); }
@@ -510,7 +505,7 @@ class LiveMap extends Page
                 box-shadow:0 0 0 2px var(--sel); }
     .lm-shop { transform:translateY(50%); width:10px; height:10px; border-radius:2px; background:#6B7280; border:1.5px solid #fff; }
 
-    .lm-t-moving { color:var(--t-moving); } .lm-t-stopped { color:var(--t-stopped); } .lm-t-offline { color:var(--t-offline); }
+    .lm-t-moving { color:var(--t-moving); } .lm-t-stopped { color:var(--t-stopped); } .lm-t-offline, .lm-t-no_location { color:var(--t-offline); }
     .lm-t-alert { color:var(--alert); } .lm-t-off_duty, .lm-t-on_break, .lm-t-waiting { color:var(--t-off); }
     .lm-chip { padding:2px 10px; border-radius:999px; font-size:12px; border:1px solid rgba(127,127,127,.3); }
     .lm-chip.on { background:var(--sel); border-color:var(--sel); color:#fff; }
@@ -528,10 +523,11 @@ window.gm_authFailure = () => window.dispatchEvent(new Event('lm-map-failed'));
 
 function liveMap(cfg) {
     // Google objects live here, outside Alpine's reactive proxies
-    let map, AME, clusterer, traffic, accCircle, ghost;
-    let fitted = false, okAt = 0, pts = [];
+    let map, AME, traffic, accCircle, ghost;
+    let fitted = false, okAt = 0, pts = [], timers = [], routeAt = 0, onVisibility;
     const markers = new Map(), routeLayer = [], shopMarkers = [];
     const PLAY_SEC_PER_SEC = 300;        // 1× = 5 min of the day per second
+    const ROUTE_EVERY_MS = 180000;       // live route of the selected employee: every 3 min, not every poll
     const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: cfg.tz, hour: '2-digit', minute: '2-digit' });
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
     const el = (cls, html = '', style = '') => { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; d.style.cssText = style; return d; };
@@ -539,45 +535,48 @@ function liveMap(cfg) {
 
     return {
         rows: [], at: null, now: Date.now(), notSetUp: !cfg.key || !cfg.mapId, failed: !cfg.key || !cfg.mapId,
-        q: '', filter: 'all', sel: null, date: cfg.today, follow: false, route: null,
+        q: '', filter: 'all', sel: null, date: cfg.today, route: null,
         play: { on: false, t: 0, speed: 1 },
-        layers: { customers: false, traffic: false, cluster: true },
+        layers: { customers: false, traffic: false },
         today: cfg.today,
 
         async init() {
             window.addEventListener('lm-map-failed', () => (this.failed = true));
             await this.refresh();                                    // the list works even without the map
-            setInterval(() => this.refresh(), cfg.pollSec * 1000);
-            setInterval(() => (this.now = Date.now()), 10000);
+            this.startPolling();
+            // Hidden tab (other tab, phone screen off): no polling at all; back → refresh at once
+            onVisibility = () => { if (document.hidden) this.stopPolling(); else { this.refresh(); this.startPolling(); } };
+            document.addEventListener('visibilitychange', onVisibility);
             if (this.failed) return;
 
             await window.lmMapsReady;
             ({ AdvancedMarkerElement: AME } = await google.maps.importLibrary('marker'));
             const { Map } = await google.maps.importLibrary('maps');
-            const dark = document.documentElement.classList.contains('dark');
 
             map = new Map(this.$refs.map, {
                 mapId: cfg.mapId, center: cfg.center, zoom: cfg.zoom,
-                colorScheme: dark ? google.maps.ColorScheme.DARK : google.maps.ColorScheme.LIGHT,
                 streetViewControl: false, clickableIcons: false, gestureHandling: 'greedy',
-            });
-            clusterer = new markerClusterer.MarkerClusterer({
-                map,
-                algorithm: new markerClusterer.SuperClusterAlgorithm({ maxZoom: 11, radius: 60 }),
-                renderer: { render: ({ count, position, markers: ms }) => new AME({ position, zIndex: 1000 + count, content: this.clusterEl(count, ms) }) },
             });
             traffic = new google.maps.TrafficLayer();
             accCircle = new google.maps.Circle({ strokeColor: '#7C3AED', strokeOpacity: .4, strokeWeight: 1, fillColor: '#7C3AED', fillOpacity: .1, clickable: false });
 
             map.addListener('zoom_changed', () => this.zoomClasses());
-            map.addListener('heading_changed', () => markers.forEach((m) => this.rotate(m.content)));
             map.addListener('click', () => this.deselect());
-            map.addListener('dragstart', () => (this.follow = false));
             this.zoomClasses();
             this.draw();
         },
 
+        destroy() {                                                  // Alpine: page left (also SPA navigation)
+            this.stopPolling();
+            document.removeEventListener('visibilitychange', onVisibility);
+        },
+
         // ---------- data ----------
+        startPolling() {
+            this.stopPolling();
+            timers = [setInterval(() => this.refresh(), cfg.pollSec * 1000), setInterval(() => (this.now = Date.now()), 10000)];
+        },
+        stopPolling() { timers.forEach(clearInterval); timers = []; },
         async refresh() {
             try {
                 const s = await this.$wire.positions();
@@ -585,15 +584,13 @@ function liveMap(cfg) {
             } catch (e) { return; }                                  // pill turns orange (stale)
             this.draw();
             if (map && !fitted && this.rows.some((e) => e.lat != null)) { this.fitAll(); fitted = true; }
-            if (this.sel && this.date === cfg.today && !this.play.on) this.loadRoute(false);
-            const e = this.cur();
-            if (map && this.follow && e?.lat != null) map.panTo({ lat: e.lat, lng: e.lng });
+            if (this.sel && this.date === cfg.today && !this.play.on && Date.now() - routeAt >= ROUTE_EVERY_MS) this.loadRoute(false);
         },
         stale() { return okAt && this.now - okAt > 2 * cfg.pollSec * 1000; },
         pill() { return this.stale() ? `Couldn't refresh · showing data from ${this.at}` : `Updated ${this.at ?? '…'} · every ${cfg.pollSec} s`; },
 
         cur() { return this.rows.find((e) => e.id === this.sel); },
-        kind(e) { return e.badge ? 'alert' : (['off_duty', 'on_break', 'waiting'].includes(e.status) ? 'off' : e.status); },
+        kind(e) { return e.badge ? 'alert' : (['off_duty', 'on_break', 'waiting'].includes(e.status) ? 'off' : e.status === 'no_location' ? 'offline' : e.status); },
         counts() {
             const c = { all: this.rows.length, moving: 0, stopped: 0, offline: 0, alert: 0, off: 0 };
             this.rows.forEach((e) => c[this.kind(e)]++);
@@ -614,19 +611,14 @@ function liveMap(cfg) {
                 let m = markers.get(e.id);
                 if (e.lat == null || !visible.has(e.id)) { if (m) { m.map = null; markers.delete(e.id); } continue; }
                 if (!m) {
-                    m = new AME({ position: { lat: e.lat, lng: e.lng }, content: el('lm-mk'), title: e.name });
+                    m = new AME({ map, content: el('lm-mk'), title: e.name });
                     m.addListener('click', () => this.select(e.id));
                     markers.set(e.id, m);
-                } else this.glide(m, e.lat, e.lng);
+                }
+                m.position = { lat: e.lat, lng: e.lng };              // static: jumps to the new point each poll
                 this.paint(m, e);
             }
             for (const [id, m] of markers) if (!this.rows.some((e) => e.id === id)) { m.map = null; markers.delete(id); }
-
-            clusterer.clearMarkers(true);
-            const all = [...markers.entries()];
-            all.forEach(([id, m]) => (m.map = (this.layers.cluster && id !== this.sel) ? null : map));
-            if (this.layers.cluster) clusterer.addMarkers(all.filter(([id]) => id !== this.sel).map(([, m]) => m), true);
-            clusterer.render();
 
             const e = this.cur(), acc = this.route?.accuracy;
             const show = e?.lat != null && acc && this.date === cfg.today && map.getZoom() >= 15;
@@ -637,35 +629,8 @@ function liveMap(cfg) {
             const d = m.content, selected = e.id === this.sel;
             d.className = `lm-mk lm-${e.status} ${e.fresh ?? ''}` + (e.badge ? ' alert' : '') + (selected ? ' sel' : '');
             d.style.setProperty('--id', e.color);
-            d.dataset.kind = this.kind(e);
-            d.dataset.bearing = e.bearing ?? 0;
-            d.innerHTML = `<i class="lm-arrow"></i><b class="lm-av">${esc(e.initials)}</b><i class="lm-badge">${e.badge ? '!' : '…'}</i><span class="lm-name">${esc(e.name)}</span>`;
-            this.rotate(d);
+            d.innerHTML = `<b class="lm-av">${esc(e.initials)}</b><i class="lm-badge">${e.badge ? '!' : '…'}</i><span class="lm-name">${esc(e.name)}</span>`;
             m.zIndex = selected ? 9999 : (e.status === 'off_duty' ? 1 : 10);
-        },
-        rotate(d) {
-            const a = d.querySelector('.lm-arrow');
-            if (a) a.style.transform = `rotate(${(+d.dataset.bearing) - (map.getHeading() || 0)}deg) translateY(-31px)`;
-        },
-        glide(m, lat, lng) {                                         // smooth move over 1 s (PLAN §8.5)
-            const p = m.position, la = typeof p.lat === 'function' ? p.lat() : p.lat, ln = typeof p.lng === 'function' ? p.lng() : p.lng;
-            if (la === lat && ln === lng) return;
-            const t0 = performance.now();
-            const step = (t) => {
-                const k = Math.min(1, (t - t0) / 1000);
-                m.position = { lat: la + (lat - la) * k, lng: ln + (lng - ln) * k };
-                if (k < 1) requestAnimationFrame(step);
-            };
-            requestAnimationFrame(step);
-        },
-        clusterEl(count, ms) {                                       // count + mini status bar (design 03-map §4.2)
-            const n = { moving: 0, stopped: 0, offline: 0, alert: 0, off: 0 };
-            ms.forEach((m) => n[m.content.dataset.kind]++);
-            let at = 0, stops = [];
-            for (const [k, c] of [['moving', 'var(--moving)'], ['stopped', 'var(--stopped)'], ['alert', 'var(--alert)'], ['offline', 'var(--offline)'], ['off', 'var(--off)']]) {
-                const w = n[k] / count * 100; stops.push(`${c} ${at}% ${at + w}%`); at += w;
-            }
-            return el('lm-cl', `${count}<i style="background:linear-gradient(to right, ${stops.join(',')})"></i>`);
         },
         zoomClasses() {
             const z = map.getZoom();
@@ -685,11 +650,9 @@ function liveMap(cfg) {
 
         // ---------- selection + route ----------
         select(id) {
-            this.sel = id; this.date = cfg.today; this.follow = false; this.stopPlay();
+            this.sel = id; this.date = cfg.today; this.stopPlay();
             const e = this.cur();
             if (map && e?.lat != null) {
-                map.setTilt(45);
-                map.setHeading(e.status === 'moving' && e.fresh === 'fresh' ? (e.bearing ?? 0) : 0);
                 map.setZoom(Math.max(map.getZoom(), 16));
                 map.panTo({ lat: e.lat, lng: e.lng });
             }
@@ -698,12 +661,12 @@ function liveMap(cfg) {
         },
         deselect() {
             if (!this.sel) return;
-            this.sel = null; this.route = null; this.follow = false; this.stopPlay(); this.clearRoute();
-            map?.setTilt(0); map?.setHeading(0);
+            this.sel = null; this.route = null; this.stopPlay(); this.clearRoute();
             this.draw();
         },
         async loadRoute(fit) {
             const id = this.sel, date = this.date;
+            routeAt = Date.now();
             const r = await this.$wire.dayRoute(id, date);
             if (this.sel !== id || this.date !== date) return;      // user moved on meanwhile
             pts = r.points;
@@ -718,7 +681,7 @@ function liveMap(cfg) {
                 map.fitBounds(b, 60);
             }
         },
-        changeDate() { this.stopPlay(); this.follow = false; this.loadRoute(true); },
+        changeDate() { this.stopPlay(); this.loadRoute(true); },
         clearRoute() {
             routeLayer.forEach((o) => (o.setMap ? o.setMap(null) : (o.map = null)));
             routeLayer.length = 0;
@@ -781,7 +744,6 @@ function liveMap(cfg) {
             if (!ghost) ghost = new AME({ content: el('lm-ghost'), zIndex: 9000 });
             ghost.content.style.setProperty('--id', this.cur()?.color ?? '#2563EB');
             ghost.position = pos; ghost.map = map;
-            if (this.follow) map.panTo(pos);
         },
         clock(ts) { return ts ? fmt.format(ts * 1000) : '–'; },
 
@@ -800,7 +762,6 @@ function liveMap(cfg) {
 </script>
 
 @if ($cfg['key'] && $cfg['mapId'])
-    <script src="https://unpkg.com/@googlemaps/markerclusterer@2.5.3/dist/index.min.js"></script>
     <script async
         src="https://maps.googleapis.com/maps/api/js?key={{ urlencode($cfg['key']) }}&v=weekly&loading=async&callback=lmInitMaps"
         onerror="window.dispatchEvent(new Event('lm-map-failed'))"></script>
@@ -830,7 +791,7 @@ function liveMap(cfg) {
                 </x-filament::input.wrapper>
 
                 <div class="flex flex-wrap gap-2">
-                    <template x-for="[k, label] in [['all','All'],['moving','Moving'],['stopped','Stopped'],['offline','Offline'],['alert','Alerts'],['off','Off duty / break']]" :key="k">
+                    <template x-for="[k, label] in [['all','All'],['moving','Moving'],['stopped','Stopped'],['offline','Offline / no location'],['alert','Alerts'],['off','Off duty / break']]" :key="k">
                         <button type="button" class="lm-chip" :class="filter === k && 'on'" x-on:click="filter = k; draw()"
                                 x-text="`${label} ${counts()[k]}`"></button>
                     </template>
@@ -856,7 +817,6 @@ function liveMap(cfg) {
                 <div class="flex flex-wrap gap-4 border-t pt-3 text-sm dark:border-white/10" x-show="!failed">
                     <label class="flex items-center gap-2"><input type="checkbox" x-model="layers.customers" x-on:change="toggleCustomers()"> Customers</label>
                     <label class="flex items-center gap-2"><input type="checkbox" x-model="layers.traffic" x-on:change="toggleTraffic()"> Traffic</label>
-                    <label class="flex items-center gap-2"><input type="checkbox" x-model="layers.cluster" x-on:change="draw()"> Group nearby</label>
                 </div>
             </div>
         </template>
@@ -887,8 +847,6 @@ function liveMap(cfg) {
 
                 <div class="flex flex-wrap items-center gap-2">
                     <x-filament::button tag="a" color="gray" icon="heroicon-o-phone" x-bind:href="'tel:' + cur().phone">Call</x-filament::button>
-                    <x-filament::button color="gray" icon="heroicon-o-viewfinder-circle" x-show="!failed"
-                        x-on:click="follow = !follow" x-bind:class="follow && 'ring-2 ring-primary-500'">Follow</x-filament::button>
                     <input type="date" class="rounded-lg border-gray-300 text-sm dark:border-white/10 dark:bg-white/5"
                            :max="today" x-model="date" x-on:change="changeDate()" aria-label="Route date">
                 </div>
@@ -933,16 +891,96 @@ How it fits together:
 | Piece | Where | Note |
 |---|---|---|
 | `wire:ignore` on the root | Livewire never re-renders the map (all calls are `#[Renderless]`) | The map loads once per page visit = one Google map load |
-| Markers | `AdvancedMarkerElement` with a `div` (avatar initials, CSS ring, arrow, badge, name) | Classes on the map element switch between dots (< 13), avatars and names (≥ 15) with no redraw |
-| Live route | Reloaded on each poll while an employee is selected on today's date | One query for one employee |
+| Markers | `AdvancedMarkerElement` with a `div` (avatar initials, CSS ring, badge, name), static position (no animation) | Classes on the map element switch between dots (< 13), avatars and names (≥ 15) with no redraw |
+| Live route | Reloaded every 3 min (not every poll) while an employee is selected on today's date | One query for one employee |
+| Hidden tab | `visibilitychange` stops both timers; showing the tab refreshes at once and restarts them. `destroy()` clears them when the page is left | An open map in a background tab costs no server requests |
 | Accuracy circle | Selected employee, today, zoom ≥ 15. "Low GPS accuracy" text above 30 m | Last point's accuracy (no extra column) |
-| Dark mode | Filament `.dark` class → CSS variables + Google `ColorScheme` (at page load) | |
+| Dark mode | Filament `.dark` class → CSS variables for markers / route only; the Google map keeps its one light style | |
 
-> `ponytail:` avatars are initials only (no photo upload exists yet, Step 7). Add `<img>` in `paint()` when employee photos arrive. Follow mode, the ghost and the route redraw every poll. Fine for one selected employee.
+> `ponytail:` avatars are initials only (no photo upload exists yet, Step 7). Add `<img>` in `paint()` when employee photos arrive. The route redraws every 3 min. Fine for one selected employee.
 
 ---
 
-## 14.7 Permissions
+## 14.7 Permissions + Distance & time resource
+
+### `DailySummaryResource` (Distance & time)
+
+Built here because the map's access check needs the `DailySummary` policy. It's the **Distance & time** report (menu group Reports): one row per employee per day, totals per employee when grouped.
+
+```bash
+php artisan make:filament-resource DailySummary
+php artisan shield:generate --all
+php artisan db:seed --class=RoleSeeder      # Step 7 matrix already has `dailysummary` (Manager, HR: view)
+```
+
+Delete the generated Create / Edit pages. Keep only `index`.
+
+This resource is also what gives `DailySummary` its Shield policy, which the Live map uses for access. Step 15.5 adds its Excel download.
+
+```php
+protected static ?string $navigationLabel = 'Distance & time';
+
+protected static string|UnitEnum|null $navigationGroup = 'Reports';   // v3: ?string
+
+protected static ?string $modelLabel = 'daily summary';
+
+public static function canCreate(): bool
+{
+    return false;
+}
+
+public static function table(Table $table): Table
+{
+    $tz = config('app.display_timezone');
+    // Filament passes the value as `$state` (arguments are injected by name)
+    $km = fn ($state) => number_format($state / 1000, 1).' km';
+    $hm = fn ($state) => sprintf('%d h %02d m', intdiv((int) $state, 3600), intdiv((int) $state % 3600, 60));
+    $kmh = fn ($state) => round($state * 3.6).' km/h';
+
+    return $table
+        ->defaultSort('date', 'desc')
+        ->columns([
+            TextColumn::make('date')->date('D, j M')->sortable(),
+            TextColumn::make('employee.name')->searchable()->sortable(),
+            TextColumn::make('distance_m')->label('Distance')->formatStateUsing($km)->sortable()
+                ->summarize(Sum::make()->label('Total')->formatStateUsing($km)),
+            TextColumn::make('moving_sec')->label('Moving')->formatStateUsing($hm)
+                ->summarize(Sum::make()->label('Total')->formatStateUsing($hm)),
+            TextColumn::make('stopped_sec')->label('Stopped')->formatStateUsing($hm)
+                ->summarize(Sum::make()->label('Total')->formatStateUsing($hm)),
+            TextColumn::make('stop_count')->label('Stops')->sortable()
+                ->summarize(Sum::make()->label('Total')),
+            TextColumn::make('longest_stop_sec')->label('Longest stop')->formatStateUsing($hm)
+                ->summarize(Max::make()->label('Max')->formatStateUsing($hm)),
+            TextColumn::make('max_speed')->label('Top speed')->formatStateUsing($kmh)
+                ->summarize(Max::make()->label('Max')->formatStateUsing($kmh)),
+            TextColumn::make('first_at')->label('First')->time('H:i', $tz),
+            TextColumn::make('last_at')->label('Last')->time('H:i', $tz),
+            TextColumn::make('mock_points')->label('Fake GPS')->color(fn (int $state) => $state ? 'danger' : null)
+                ->summarize(Sum::make()->label('Total')),
+        ])
+        ->groups([
+            Group::make('employee.name')->label('Employee')->collapsible(),
+        ])
+        ->filters([
+            Filter::make('dates')
+                ->schema([                                            // v3: ->form([...])
+                    DatePicker::make('from')->default(now($tz)->startOfMonth()),
+                    DatePicker::make('until')->default(now($tz)),
+                ])
+                ->query(fn (Builder $q, array $data) => $q
+                    ->when($data['from'], fn ($q, $d) => $q->where('date', '>=', $d))
+                    ->when($data['until'], fn ($q, $d) => $q->where('date', '<=', $d))),
+            SelectFilter::make('employee')->relationship('employee', 'name')->searchable()->preload(),
+        ]);   // Excel download: Step 15.5
+}
+```
+
+**Monthly per employee** = set the dates to the month and group by Employee. Each group gets its own totals row, plus a grand total at the bottom.
+
+> Filament v3: `->form()` on the filter, `protected static ?string $navigationGroup`. Summarizers: `Filament\Tables\Columns\Summarizers\{Sum, Max}`, grouping: `Filament\Tables\Grouping\Group`.
+
+### Access
 
 No new permission. The page shows for roles that can view **Daily summaries** (Step 7 matrix: Super Admin, Manager, HR). To hide the map from HR, remove that permission from HR in the Roles page. That also hides the daily summaries, which are the same tracking data.
 
@@ -958,6 +996,8 @@ No new permission. The page shows for roles that can view **Daily summaries** (S
 | Assigned areas / outside-area badge | Needs territories (design U2) |
 | Employee photo on markers | When photo upload exists |
 | Snap to road (Roads API) | Only if cleaned paths still look noisy (PLAN Deferred) |
+| Marker clustering (`@googlemaps/markerclusterer`) | Not in v1 — add clustering if markers > ~150 (dots below zoom 13 are enough for ≤ 100) |
+| Marker glide animation, heading arrow, tilt / 3D focus on select, follow mode, separate dark map style | Not in v1 (decided 2026-12-05): static markers + status ring are enough to read the team |
 | MapLibre + OpenFreeMap fallback | Only if Google costs become a problem; swap the map + marker calls in 14.6 |
 
 ---
@@ -1005,7 +1045,7 @@ class LiveStatusTest extends TestCase
     {
         $s = $this->status(null);
         $this->assertSame(['off_duty', 'Not checked in'], [$s['status'], $s['label']]);
-        $this->assertSame('Checked out · 10:00', $this->status('out', 60, 61)['label']);
+        $this->assertSame('Off duty', $this->status('out', 60, 61)['label']);              // no times, no position
         $this->assertNull($this->status('out', 60, 61, alerts: ['gps_off' => $this->at(70)])['badge']);
     }
 
@@ -1027,8 +1067,11 @@ class LiveStatusTest extends TestCase
         $delayed = $this->status('in', seenMinAgo: 9, speed: 10.0);
         $this->assertSame(['moving', 'delayed', 'Delayed · last update 9 min ago'], [$delayed['status'], $delayed['fresh'], $delayed['label']]);
 
-        $offline = $this->status('in', seenMinAgo: 42);
-        $this->assertSame(['offline', 'Offline · last seen 42 min ago'], [$offline['status'], $offline['label']]);
+        $stale = $this->status('in', seenMinAgo: 42);                                       // old point, phone may still be in contact
+        $this->assertSame(['no_location', 'No location · last point 42 min ago'], [$stale['status'], $stale['label']]);
+
+        $offline = $this->status('in', seenMinAgo: 42, alerts: ['offline' => $this->at(10)]);  // Step 12 rule
+        $this->assertSame(['offline', 'Offline · since 10:50'], [$offline['status'], $offline['label']]);
     }
 
     public function test_age_counts_from_break_end_when_no_newer_point(): void
@@ -1036,7 +1079,7 @@ class LiveStatusTest extends TestCase
         // Last point before a 60-min break; break ended 2 min ago → not offline yet
         $this->assertSame('fresh', $this->status('break_end', 2, seenMinAgo: 62)['fresh']);
         $this->assertSame('waiting', $this->status('in', 3)['status']);
-        $this->assertSame('Offline · no location since 10:40', $this->status('in', 20)['label']);
+        $this->assertSame('No location since 10:40', $this->status('in', 20)['label']);
     }
 
     public function test_badge_priority(): void
@@ -1130,6 +1173,19 @@ class LiveMapTest extends TestCase
         $this->assertSame(['moving', 'fresh', 22.58], [$row['status'], $row['fresh'], $row['lat']]);
     }
 
+    public function test_checked_out_employee_has_no_marker(): void
+    {
+        $this->actingAs($this->staff('super_admin'));
+        $this->employee->attendances()->create(['uuid' => (string) Str::uuid(), 'type' => 'in', 'at' => now()->subHours(3), 'lat' => 22.57, 'lng' => 88.36]);
+        $this->employee->attendances()->create(['uuid' => (string) Str::uuid(), 'type' => 'out', 'at' => now()->subHour(), 'lat' => 22.57, 'lng' => 88.36]);
+        $this->employee->update(['last_lat' => 22.58, 'last_lng' => 88.37, 'last_seen_at' => now()->subHour()]);
+
+        $row = (new LiveMap)->positions()['employees'][0];
+
+        $this->assertSame(['off_duty', 'Off duty'], [$row['status'], $row['label']]);
+        $this->assertNull($row['lat']);
+    }
+
     public function test_route_skips_fake_gps_and_jumps(): void
     {
         $this->actingAs($this->staff('super_admin'));
@@ -1154,30 +1210,35 @@ Step 6 `DayAnalyzerTest` keeps passing (14.3 only moves code).
 |---|---|
 | Open `/map` as Manager | Map + list; markers fit on screen; pill "Updated 14:32 · every 30 s" |
 | Website Editor | No "Live map" in the menu; `/map` → 403 |
-| Employee walking with the app | Marker glides every 30 s, green ring + arrow, "Moving · 5 km/h" |
-| Employee sitting still 10 min | Amber ring, no arrow; after the next summary run "Stopped · 10 min at …" |
-| Phone in airplane mode | After ~5 min orange clock badge "Delayed"; after 15 min dashed grey ring "Offline · last seen …" |
+| Employee walking with the app | Marker jumps to the new point every 30 s, green ring, "Moving · 5 km/h" |
+| Employee sitting still 10 min | Amber ring; after the next summary run "Stopped · 10 min at …" |
+| Phone in airplane mode | After ~5 min orange clock badge "Delayed"; after 15 min dashed grey ring "No location · last point …"; after ~30 min "Offline · since …" (Step 12 alert, same moment as the bell) |
 | Turn location off on the phone | Red `!` badge, "Location turned off · since …" (Step 12 heartbeat) |
-| On break / checked out | Faded marker with hollow ring; "On break · 12 min" / "Checked out · 18:05" |
-| Zoom out below 13 / 12 | Avatars become dots, then count bubbles with a status bar |
-| Click a marker | Camera tilts and zooms; route with arrows, numbered stops, store pins; dashed line over a 15-min gap |
+| On break | Faded marker with hollow ring; "On break · 12 min" |
+| Checked out / not yet checked in | No marker (not even the last position); list row "Off duty" / "Not checked in" |
+| Switch to another browser tab for 2 min | DevTools → Network: no `positions` calls while hidden; back → one call at once, then every 30 s |
+| Zoom out below 13 | Avatars become status dots (no clustering) |
+| Click a marker | Map zooms to the employee (no tilt); route with arrows, numbered stops, store pins; dashed line over a 15-min gap |
 | Pick yesterday in the date box | Route of that day fitted on screen; tiles show that day's totals |
-| Play at 4× | Dot runs along the route; slider and clock move; Follow keeps it centred |
+| Play at 4× | Dot runs along the route; slider and clock move |
 | Empty `GOOGLE_MAPS_JS_KEY` (`php artisan optimize` after) | "Map not set up yet" panel; no request to `maps.googleapis.com` (DevTools → Network); list, filters, employee details keep updating; no JS errors |
 | Wrong Google key | "Map unavailable" panel; the list keeps updating |
 | Network off on the manager's laptop | Pill turns orange "Couldn't refresh · showing data from 14:32" |
-| Dark mode (Filament toggle + reload) | Dark map style and marker colours |
+| Dark mode (Filament toggle + reload) | Dark panel + marker colours; map stays the light style |
 
 ---
 
 ## 14.10 Done when
 
-- [ ] `.env` Google key (referrer-restricted, quota cap) + vector Map ID with light/dark styles
+- [ ] `.env` Google key (referrer-restricted, quota cap) + vector Map ID with one light style
 - [ ] `config/services.php` + `tracker.map` config
 - [ ] `DayAnalyzer::clean()` extracted; Step 6 tests pass
-- [ ] `LiveStatus` + `LiveMap` page (positions, dayRoute, customers), visible only with Daily summaries → view
-- [ ] Markers: status rings, arrow, alert/delayed badges, dots, clusters, names, smooth movement
-- [ ] Selected employee: panel, tiles, call, follow, route with gaps, stops, visits, accuracy circle
+- [ ] `DailySummaryResource` (Distance & time) + Shield `dailysummary` permissions seeded
+- [ ] `LiveStatus` + `LiveMap` page (positions, dayRoute, customers), visible only with Daily summaries → view; below Dashboard (landing page)
+- [ ] Off-duty employees: list row only, no marker; "Offline" = Step 12 alert, stale points = "No location"
+- [ ] Polling paused while the tab is hidden; route refresh every 3 min
+- [ ] Markers: static, status rings, alert/delayed badges, dots below zoom 13, names (no clustering / animation)
+- [ ] Selected employee: panel, tiles, call, route with gaps, stops, visits, accuracy circle
 - [ ] Route history by date + playback 1×/2×/4×
-- [ ] Layers: customers, traffic, grouping; "Map unavailable" fallback; stale pill
+- [ ] Layers: customers, traffic; "Map unavailable" fallback; stale pill
 - [ ] `LiveStatusTest`, `LiveMapTest` and earlier tests pass; browser checks done

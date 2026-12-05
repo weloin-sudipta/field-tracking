@@ -2,7 +2,7 @@
 
 Turn raw location points into the numbers the admin sees: total distance, moving time, stops (count, duration, longest, address), max speed, fake-GPS count.
 
-**Prerequisite:** Step 5 done (points arriving in `locations`). Step 3 migration includes the `received_at` index.
+**Prerequisite:** Step 5 done (points arriving in `locations`). Step 3 migration includes the `received_at` index (InnoDB secondary index carries the `(employee_id, recorded_at)` PK, so the incremental query below reads only that index).
 
 ---
 
@@ -27,6 +27,8 @@ every 5 min (cron → Laravel scheduler)
 ```
 
 Each run **recomputes the whole day** for affected employees. Idempotent: running it twice gives the same result, late uploads are handled automatically, changing a setting and re-running with `--date` fixes old days.
+
+**Stop IDs are not stable**: every recompute deletes and recreates the day's stops. Anything that refers to a stop (reports, live map, exports, links) must key on `(employee_id, start_at)`, never `stops.id`.
 
 ---
 
@@ -103,6 +105,16 @@ class DayAnalyzer
             }
 
             $prev = end($kept);
+
+            // Keep-alive fix (09 §9.9): the phone only sends it when it has NOT moved, and its
+            // position may be a 100 m Wi-Fi guess. Re-use the last real position with the new time:
+            // stops keep growing, distance adds 0, the jump filter never sees the noisy fix.
+            if (! empty($p['is_heartbeat'])) {
+                if ($prev && $p['ts'] > $prev['ts']) {
+                    $kept[] = ['lat' => $prev['lat'], 'lng' => $prev['lng'], 'speed' => 0.0, 'ts' => $p['ts']];
+                }
+                continue;
+            }
 
             if ($prev) {
                 $dt = $p['ts'] - $prev['ts'];
@@ -223,6 +235,7 @@ namespace App\Console\Commands;
 
 use App\Models\Customer;
 use App\Models\DailySummary;
+use App\Models\Employee;
 use App\Models\Location;
 use App\Models\Stop;
 use App\Models\Visit;
@@ -245,20 +258,25 @@ class SummarizeTracking extends Command
     public function handle(): void
     {
         if ($date = $this->option('date')) {
-            $ids = Location::whereBetween('recorded_at', $this->dayRange($date))
-                ->distinct()->pluck('employee_id');
+            // Per employee: each exists() uses the (employee_id, recorded_at) PK; a plain
+            // whereBetween('recorded_at') across all employees would scan the whole table.
+            $range = $this->dayRange($date);
+            $count = 0;
 
-            foreach ($ids as $id) {
-                $this->summarize($id, $date);
+            foreach (Employee::pluck('id') as $id) {
+                if (Location::where('employee_id', $id)->whereBetween('recorded_at', $range)->exists()) {
+                    $this->summarize($id, $date);
+                    $count++;
+                }
             }
-            $this->info("Recomputed {$date} for {$ids->count()} employees");
+            $this->info("Recomputed {$date} for {$count} employees");
 
             return;
         }
 
         $startedAt = now();
         $since = Carbon::createFromTimestamp(
-            Cache::get('tracker:summarized_until', now()->subDay()->timestamp) - 60 // 1 min overlap
+            Cache::get('tracker:summarized_until', now()->subDay()->timestamp) - 60 // 1 min overlap: rows committed while the previous run was querying
         );
 
         $changed = Location::where('received_at', '>=', $since)
@@ -302,12 +320,13 @@ class SummarizeTracking extends Command
             ->whereBetween('recorded_at', $range)
             ->orderBy('recorded_at')
             ->toBase()
-            ->get(['lat', 'lng', 'speed', 'is_mock', 'recorded_at'])
+            ->get(['lat', 'lng', 'speed', 'is_mock', 'is_heartbeat', 'recorded_at'])
             ->map(fn ($p) => [
                 'lat' => (float) $p->lat,
                 'lng' => (float) $p->lng,
                 'speed' => $p->speed === null ? null : (float) $p->speed,
                 'is_mock' => (bool) $p->is_mock,
+                'is_heartbeat' => (bool) $p->is_heartbeat,
                 'ts' => strtotime($p->recorded_at.' UTC'),
             ])
             ->all();
@@ -327,7 +346,7 @@ class SummarizeTracking extends Command
                 ],
             );
 
-            // Replace the day's stops, keeping addresses already fetched for the same place
+            // Replace the day's stops (new ids every run), keeping addresses already fetched for the same place
             $old = Stop::where('employee_id', $employeeId)->whereBetween('start_at', $range)->get();
             Stop::whereKey($old->modelKeys())->delete();
 
@@ -496,12 +515,15 @@ Nominatim policy: identify the app in `User-Agent` (app name + contact email fro
 ```php
 use Illuminate\Support\Facades\Schedule;
 
-Schedule::command('model:prune')->daily();
-Schedule::command('tracker:summarize')->everyFiveMinutes()->withoutOverlapping();
-Schedule::command('tracker:geocode')->everyFiveMinutes()->withoutOverlapping();
+Schedule::command('model:prune')->daily()->withoutOverlapping(10);
+Schedule::command('tracker:summarize')->everyFiveMinutes()->withoutOverlapping(10)
+    ->thenPingIf(filled(config('services.healthchecks.summarize')), (string) config('services.healthchecks.summarize')); // dead-scheduler alert, see 17 §17.10 Monitoring
+Schedule::command('tracker:geocode')->everyFiveMinutes()->withoutOverlapping(10)->runInBackground(); // ~1 req/s Nominatim: don't delay alerts / auto check-out (11.7, 12.7)
 ```
 
-Hosting cron (already from Step 2): `* * * * * php ~/tracker/backend/artisan schedule:run >> /dev/null 2>&1`
+`withoutOverlapping(10)`: the lock expires after 10 minutes, so a run killed by the host (no `finally`) doesn't block the command for the default 24 h.
+
+Hosting cron (same line as Steps 2 and 17): `* * * * * cd ~/tracker/current && php artisan schedule:run >> /dev/null 2>&1`
 
 Admin numbers are therefore at most ~5 minutes behind. The live map position itself is real-time (`employees.last_*`).
 
@@ -559,6 +581,21 @@ class DayAnalyzerTest extends TestCase
         return $points;
     }
 
+    public function test_heartbeat_points_extend_stop_but_add_no_distance(): void
+    {
+        $t = 1_700_000_000;
+        $pts = [['lat' => 22.5726, 'lng' => 88.3639, 'ts' => $t]];
+        for ($m = 2; $m <= 10; $m += 2) { // 10 min still: only keep-alives, each ~80 m off (Wi-Fi fix)
+            $pts[] = ['lat' => 22.5733, 'lng' => 88.3639, 'is_heartbeat' => true, 'ts' => $t + $m * 60];
+        }
+
+        $r = (new DayAnalyzer(150, 75, 300))->analyze($pts);
+
+        $this->assertCount(1, $r['stops']);
+        $this->assertSame(600, $r['stops'][0]['duration_sec']);
+        $this->assertSame(0, $r['distance_m']);
+    }
+
     public function test_distance_excludes_stop_jitter(): void
     {
         $r = (new DayAnalyzer)->analyze($this->route());
@@ -613,17 +650,82 @@ class DayAnalyzerTest extends TestCase
 
 namespace Tests\Feature;
 
+use App\Models\Customer;
 use App\Models\DailySummary;
 use App\Models\Employee;
 use App\Models\Location;
 use App\Models\Stop;
+use App\Models\Visit;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class SummarizeTrackingTest extends TestCase
 {
     use RefreshDatabase;
+
+    /** $minutes of points every 10 s at one place, starting at local time $from. */
+    private function stay(Employee $employee, string $from, int $minutes, array $extra = []): void
+    {
+        $start = Carbon::parse($from, 'Asia/Kolkata')->utc();
+        $rows = [];
+        for ($sec = 0; $sec <= $minutes * 60; $sec += 10) {
+            $rows[] = $extra + [
+                'employee_id' => $employee->id, 'lat' => 22.57, 'lng' => 88.36, 'accuracy' => 5,
+                'is_mock' => false, 'recorded_at' => $start->copy()->addSeconds($sec), 'received_at' => now(),
+            ];
+        }
+        Location::insert($rows);
+    }
+
+    public function test_stop_crossing_midnight_is_split(): void
+    {
+        $employee = Employee::create(['name' => 'A', 'phone' => '9000000001', 'password' => 'x']);
+        $this->stay($employee, '2026-12-01 23:50', 20);
+
+        $this->artisan('tracker:summarize')->assertSuccessful();
+
+        $this->assertEquals(2, Stop::count());
+        $this->assertEquals(['2026-12-01', '2026-12-02'], DailySummary::orderBy('date')->pluck('date')->all());
+        $this->assertTrue(Stop::orderBy('start_at')->first()->end_at->lte(Carbon::parse('2026-12-02', 'Asia/Kolkata')));
+    }
+
+    public function test_late_visit_names_stop_on_next_incremental_run(): void
+    {
+        $this->freezeTime();
+        $employee = Employee::create(['name' => 'A', 'phone' => '9000000001', 'password' => 'x']);
+        $this->stay($employee, '2026-12-01 10:00', 15, ['received_at' => now()->subMinutes(10)]); // not re-picked by run 2
+        $this->artisan('tracker:summarize')->assertSuccessful();
+        $this->assertNull(Stop::sole()->visit_id);
+
+        $this->travel(5)->minutes();
+        $store = Customer::create(['name' => 'S', 'phone' => '9800000001']);
+        $visit = Visit::create([
+            'uuid' => (string) Str::uuid(), 'employee_id' => $employee->id, 'customer_id' => $store->id,
+            'outcome' => 'follow_up', 'lat' => 22.57, 'lng' => 88.36,
+            'started_at' => Carbon::parse('2026-12-01 10:05', 'Asia/Kolkata'),
+            'submitted_at' => Carbon::parse('2026-12-01 10:10', 'Asia/Kolkata'),
+        ]);
+        $this->artisan('tracker:summarize')->assertSuccessful(); // no new points, only the visit
+
+        $this->assertSame($visit->id, Stop::sole()->visit_id);
+        $this->assertSame($store->id, Stop::sole()->customer_id);
+    }
+
+    public function test_incremental_cursor_overlap_catches_rows_committed_during_previous_run(): void
+    {
+        $this->freezeTime();
+        $employee = Employee::create(['name' => 'A', 'phone' => '9000000001', 'password' => 'x']);
+        $this->artisan('tracker:summarize')->assertSuccessful(); // cursor = now
+
+        // Row committed 30 s before the cursor, after the previous run's query
+        $this->stay($employee, '2026-12-01 10:00', 10, ['received_at' => now()->subSeconds(30)]);
+        $this->travel(5)->minutes();
+        $this->artisan('tracker:summarize')->assertSuccessful();
+
+        $this->assertEquals(1, DailySummary::where('date', '2026-12-01')->count());
+    }
 
     public function test_builds_summary_and_stops_idempotently(): void
     {
@@ -689,6 +791,7 @@ php artisan schedule:list
 - [ ] `display_timezone` added to `config/app.php`
 - [ ] `DayAnalyzer`, `tracker:summarize`, `tracker:geocode` created
 - [ ] A visit uploaded late (after its day was summarized) still names its stop on the next run
-- [ ] Both scheduled every 5 minutes
+- [ ] Both scheduled every 5 minutes with `withoutOverlapping(10)`; host cron is `cd ~/tracker/current && php artisan schedule:run`
+- [ ] Nothing stores or links `stops.id` (key on `employee_id` + `start_at`)
 - [ ] Unit + feature tests pass
 - [ ] After uploading a real day's points, `daily_summaries` and `stops` look right on a map check

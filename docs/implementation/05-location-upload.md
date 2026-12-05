@@ -58,7 +58,8 @@ every 3 min (WorkManager, network required):
 | `activity` | `still` / `walking` / `vehicle` / `unknown` | | From Activity Recognition (`ON_FOOT/WALKING/RUNNING` → walking, `IN_VEHICLE/ON_BICYCLE` → vehicle) |
 | `battery` | int 0–100 | | |
 | `is_mock` | bool | | `Location.isMock` (API 31+) / `isFromMockProvider` |
-| `recorded_at` | int, **epoch milliseconds** | ✅ | `Location.time` (GPS time, not phone clock) |
+| `is_heartbeat` | bool | | Keep-alive fix while still (09 §9.9). Stored for presence/last contact; never adds distance |
+| `recorded_at` | int, **epoch milliseconds** | ✅ | Trusted time: `elapsedRealtimeNanos` mapped onto the server-anchored TimeKeeper (09 §9.7); `Location.time` only without an anchor |
 
 Max **500 points** per request. Epoch ms avoids all timezone/format bugs.
 
@@ -91,14 +92,14 @@ Max **500 points** per request. Epoch ms avoids all timezone/format bugs.
 | Rule | Action |
 |---|---|
 | Wrong types / lat-lng out of range / >500 points | `422` whole batch |
-| `accuracy` > `max_accuracy_m` (30) | Drop point silently (old app versions may not filter) |
+| `accuracy` > `max_accuracy_m` (30), or > `max_heartbeat_accuracy_m` (100) for `is_heartbeat` points | Drop point silently (old app versions may not filter) |
 | `recorded_at` more than 5 min in future | Drop (phone clock / tampering) |
 | `recorded_at` older than `max_backlog_days` (7; raise to 30 if staff work offline for long) | Drop |
-| Same `(employee_id, recorded_at)` already stored | Ignored by unique index |
+| Same `(employee_id, recorded_at)` already stored | Ignored by primary key (`insertOrIgnore`) |
 | Mock location | **Stored** with `is_mock = true` (evidence), excluded from distance (Step 6), alert raised |
-| Battery < 15% | Alert raised |
+| Battery < 15% on the newest point, and that point < 15 min old | Alert raised (old backlog points don't alert) |
 | Points older than current `last_seen_at` (offline backlog) | Stored, but do **not** move the live position backwards |
-| Alerts | Max one per type per employee per hour |
+| Alerts | Max one per type per employee per hour of **event time** (`occurred_at` = point's `recorded_at`, not upload time). Optional dedupe key (e.g. visit alerts: `visit:{id}`) → once per key |
 
 Range checks filter points instead of failing validation, so one bad point never blocks the phone's upload queue.
 
@@ -111,23 +112,30 @@ Speed-jump filtering needs consecutive points, so it runs when computing distanc
 Add to `app/Models/Employee.php`:
 
 ```php
-public function raiseAlert(string $type, string $message, array $data = []): void
+public function raiseAlert(string $type, string $message, array $data = [], ?\DateTimeInterface $at = null, ?string $key = null): void
 {
+    $at = Carbon::instance($at ?? now()); // event time (a backlog upload must not stamp "now")
+
+    // With $key (e.g. "visit:123"): once ever per key. Without: once per type per hour of event time.
     $recent = $this->alerts()
         ->where('type', $type)
-        ->where('occurred_at', '>', now()->subHour())
+        ->when($key,
+            fn ($q) => $q->where('data->key', $key),
+            fn ($q) => $q->whereBetween('occurred_at', [$at->copy()->subHour(), $at->copy()->addHour()]))
         ->exists();
 
     if (! $recent) {
         $this->alerts()->create([
             'type' => $type,
             'message' => $message,
-            'data' => $data ?: null,
-            'occurred_at' => now(),
+            'data' => ($key ? ['key' => $key] : []) + $data ?: null,
+            'occurred_at' => $at,
         ]);
     }
 }
 ```
+
+(`use Illuminate\Support\Carbon;` at the top of the model.)
 
 Push notification to admin on new alert: Alerts step.
 
@@ -161,6 +169,7 @@ class LocationController extends Controller
             'points.*.activity' => ['nullable', 'in:still,walking,vehicle,unknown'],
             'points.*.battery' => ['nullable', 'integer', 'between:0,100'],
             'points.*.is_mock' => ['nullable', 'boolean'],
+            'points.*.is_heartbeat' => ['nullable', 'boolean'],
             'points.*.recorded_at' => ['required', 'integer'],
         ]);
 
@@ -169,9 +178,10 @@ class LocationController extends Controller
         $minMs = $now->copy()->subDays(config('tracker.max_backlog_days'))->getTimestampMs();
         $maxMs = $now->copy()->addMinutes(5)->getTimestampMs();
         $maxAccuracy = config('tracker.max_accuracy_m');
+        $maxHeartbeatAccuracy = config('tracker.max_heartbeat_accuracy_m');
 
         $rows = collect($data['points'])
-            ->filter(fn ($p) => $p['accuracy'] <= $maxAccuracy
+            ->filter(fn ($p) => $p['accuracy'] <= (($p['is_heartbeat'] ?? false) ? $maxHeartbeatAccuracy : $maxAccuracy)
                 && $p['recorded_at'] >= $minMs
                 && $p['recorded_at'] <= $maxMs)
             ->sortBy('recorded_at')
@@ -185,6 +195,7 @@ class LocationController extends Controller
                 'activity' => $p['activity'] ?? null,
                 'battery' => $p['battery'] ?? null,
                 'is_mock' => (bool) ($p['is_mock'] ?? false),
+                'is_heartbeat' => (bool) ($p['is_heartbeat'] ?? false),
                 'recorded_at' => Carbon::createFromTimestampMs($p['recorded_at'])->utc(),
                 'received_at' => $now,
             ])
@@ -205,12 +216,14 @@ class LocationController extends Controller
             ]);
         }
 
-        if ($rows->contains('is_mock', true)) {
-            $employee->raiseAlert('mock_location', 'Fake GPS app detected');
+        if ($mock = $rows->firstWhere('is_mock', true)) {
+            $employee->raiseAlert('mock_location', 'Fake GPS app detected', at: $mock['recorded_at']);
         }
 
-        if ($last && $last['battery'] !== null && $last['battery'] < 15) {
-            $employee->raiseAlert('low_battery', "Battery at {$last['battery']}%");
+        // Only a fresh point says anything about the battery now (an old backlog point doesn't)
+        if ($last && $last['battery'] !== null && $last['battery'] < 15
+            && $last['recorded_at']->gt($now->copy()->subMinutes(15))) {
+            $employee->raiseAlert('low_battery', "Battery at {$last['battery']}%", at: $last['recorded_at']);
         }
 
         return [
@@ -227,7 +240,7 @@ class LocationController extends Controller
 
 ## 5.6 Route
 
-`routes/api.php` — inside the `auth:sanctum` group:
+`routes/api.php` — inside the `api.password-changed` group (Step 4):
 
 ```php
 use App\Http\Controllers\Api\LocationController;
@@ -324,6 +337,32 @@ class ApiLocationTest extends TestCase
         $this->upload([$this->point(['is_mock' => true, 'recorded_at' => now()->getTimestampMs()])]);
 
         $this->assertEquals(1, Alert::where('type', 'mock_location')->count());
+    }
+
+    public function test_low_battery_only_from_fresh_point(): void
+    {
+        $this->upload([$this->point(['battery' => 5, 'recorded_at' => now()->subMinutes(30)->getTimestampMs()])]);
+        $this->assertEquals(0, Alert::where('type', 'low_battery')->count());
+
+        $this->upload([$this->point(['battery' => 5])]);
+        $this->assertEquals(1, Alert::where('type', 'low_battery')->count());
+    }
+
+    public function test_alert_uses_event_time(): void
+    {
+        $at = now()->subHours(3);
+        $this->upload([$this->point(['is_mock' => true, 'recorded_at' => $at->getTimestampMs()])]);
+
+        $this->assertEquals($at->timestamp, Alert::first()->occurred_at->timestamp);
+    }
+
+    public function test_alert_dedupe_key(): void
+    {
+        $this->employee->raiseAlert('visit_far_from_store', 'Far', key: 'visit:1');
+        $this->employee->raiseAlert('visit_far_from_store', 'Far', key: 'visit:1');
+        $this->employee->raiseAlert('visit_far_from_store', 'Far', key: 'visit:2');
+
+        $this->assertEquals(2, Alert::where('type', 'visit_far_from_store')->count());
     }
 
     public function test_malformed_batch_rejected(): void

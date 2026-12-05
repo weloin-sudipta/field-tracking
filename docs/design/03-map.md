@@ -2,9 +2,11 @@
 
 The most important screen. Everything here applies to the **Live map** (05-screens §3) and, where noted, to **Route history** and **Visit monitoring**.
 
+**v1 scope:** the map exists only on the **admin PWA** (Filament page, Google Maps JS, Step 14); the employee app has no map. v1 map = **static markers** with status ring + age label, selection panel, selected employee's route polyline, minimal layers. §1–2 phone/tablet anatomy is the archived manager-app layout; the admin page layout is Step 14's. See §11 for what is cut.
+
 ---
 
-## 1. Anatomy
+## 1. Anatomy — archived (manager app layout; admin page = Step 14)
 
 ### 1.1 Phone (Compact), default state
 
@@ -78,7 +80,7 @@ On tablet the side pane replaces the bottom sheet. Selecting an employee swaps t
 
 ---
 
-## 2. Controls — position and why
+## 2. Controls — position and why — archived (glass not in v1)
 
 | Element | Position | Size | Why there |
 |---|---|---|---|
@@ -114,7 +116,7 @@ Thresholds assume uploads every 3 minutes (README A3). They live in server confi
 | **Off duty** | Outside duty hours | 50% opacity, hollow ring | "Off duty · last seen 18:05" |
 
 Rules:
-- Heading arrow and speed are shown **only** when Fresh. A stale direction is misinformation. (MUST)
+- Speed (and heading arrow, Not in v1) shown **only** when Fresh. A stale direction is misinformation. (MUST)
 - Offline markers stay at the **last known position**, styled as stale, with the time in the label. They are not removed (the last place is useful) and not animated. (MUST)
 - The global freshness pill shows **when the map data was fetched** ("Updated 14:32"), separate from each employee's point age. (MUST)
 - If the manager's app itself is offline: pill turns `warning` → "No connection · showing data from 14:32". All markers keep their own ages. (MUST)
@@ -153,22 +155,22 @@ Rules:
 | Separator | 2 dp | `#FFFFFF` |
 | Status ring | 3 dp | Status marker colour; dashed (4 dp dash, 3 dp gap) when offline |
 | Total marker | 46 dp | Anchor at **centre** (not bottom) — the person is *at* that point |
-| Heading arrow | 10 × 8 dp | 4 dp outside ring, rotates to `bearing`, flat to map (`flat = true`) |
+| Heading arrow *(Not in v1)* | 10 × 8 dp | 4 dp outside ring, rotates to `bearing`, flat to map (`flat = true`) |
 | Badge | 14 dp circle | Alert: `#DC2626` with white `!`; Delayed: `warning` with white clock |
-| Name tag | `labelSmall` on glass pill, 20 dp high | Shown at zoom ≥ 15 or when selected; max 14 chars + ellipsis |
+| Name tag | `labelSmall` on white pill (age label: "Rahul · 2 min"), 20 dp high | Shown at zoom ≥ 15 or when selected; max 14 chars + ellipsis |
 
 ### 4.2 Variants
 
 | Variant | Visual |
 |---|---|
-| Moving | Ring `moving`, arrow visible |
+| Moving | Ring `moving` (arrow Not in v1) |
 | Stopped | Ring `stopped` (with white separator for contrast), no arrow, small pause glyph in badge position at zoom ≥ 15 |
 | Offline | Avatar 40% saturation, ring dashed `offline`, no arrow |
 | Off duty | Whole marker 50% opacity, 1.5 dp hollow ring `#9CA3AF` |
 | Alert | Any of above + red badge |
 | **Selected** | Scales 46 → **56 dp**, adds 3 dp `primary` outer ring + 8 dp `accentSoft` 30% halo, name tag always visible, drawn on top (`zIndex` max) |
 | Low zoom (< 13) | **Dot marker**: 14 dp status-colour circle with 2 dp white border; no avatar (avatars become unreadable and costly) |
-| Cluster (< 12, ≥ 2 nearby) | Neutral bubble 36–48 dp (`clusterFill`), white count (`labelMedium`), plus a **mini status bar** under the count showing moving/stopped/offline proportions |
+| *(Not in v1)* Cluster (< 12, ≥ 2 nearby) | Neutral bubble 36–48 dp (`clusterFill`), white count (`labelMedium`), plus a **mini status bar** under the count showing moving/stopped/offline proportions |
 
 ### 4.3 Avatar fallbacks
 
@@ -181,11 +183,10 @@ Photo → initials (first + last name initial) on identity colour → generic pe
 | Interaction | Result |
 |---|---|
 | Tap marker | Select: marker grows, camera eases to it (zoom stays if ≥ 15, else → 16), sheet switches to employee peek (§1.2) |
-| Tap cluster | Zoom in to fit cluster members |
 | Tap map background | Deselect, sheet returns to Team summary |
 | Search → pick employee | Same as tap marker |
 | Back gesture while selected | Deselect (does not leave screen) |
-| Follow toggle (⌖) | Camera keeps selected employee centred on each update; turns off on any manual pan |
+| *(Not in v1)* Follow toggle (⌖) | Camera keeps selected employee centred on each update; turns off on any manual pan |
 
 ### Employee panel (sheet, employee mode)
 
@@ -231,10 +232,7 @@ Full: navigates to **Employee details** instead of growing further (details are 
 |---|---|
 | Map type: **Default** / Satellite / Terrain | Default |
 | Show: Customer locations | On |
-| Show: Assigned areas | Off (needs U2) |
-| Show: Traffic | Off |
 | Show: Name labels | On |
-| Group nearby employees (clustering) | On |
 
 Modal bottom sheet, solid surface (not glass), changes apply immediately (no "Apply" button).
 
@@ -246,16 +244,16 @@ Each state lists **map**, **list/panel**, and **data requirement**.
 
 | # | State | Map marker | Panel / list text | Badge / colour | Requires |
 |---|---|---|---|---|---|
-| 1 | **Moving** | Ring `moving` + heading arrow | "Moving · 24 km/h" | `moving` | ✅ points |
+| 1 | **Moving** | Ring `moving` | "Moving · 24 km/h" | `moving` | ✅ points |
 | 2 | **Stopped** | Ring `stopped`, no arrow | "Stopped · 18 min at Demo Store" | `stopped` | ✅ points + stop detection |
 | 3 | **Offline** | Dashed grey ring, desaturated, at last known position | "Offline · last seen 42 min ago, near Salt Lake" | `offline` | ✅ last_seen_at |
-| 4 | **GPS unavailable** (device location off) | Last known position, offline style + red badge | "Location turned off on phone · since 14:10" | `error` | ❌ heartbeat (U3) |
-| 5 | **Poor GPS accuracy** | Normal status ring, dashed accuracy circle when selected | "Low GPS accuracy ±85 m" | `warning` text only | ✅ accuracy (only points ≤ 30 m stored; show when latest raw accuracy reported via heartbeat — U3) |
-| 6 | **Location permission disabled** | Offline style + red badge | "Location permission removed · since 11:02" | `error` | ❌ heartbeat (U3) |
+| 4 | **GPS unavailable** (device location off) | Last known position, offline style + red badge | "Location turned off on phone · since 14:10" | `error` | ✅ heartbeat (Step 12) |
+| 5 | **Poor GPS accuracy** | Normal status ring, dashed accuracy circle when selected | "Low GPS accuracy ±85 m" | `warning` text only | ✅ accuracy (only points ≤ 30 m stored; show when latest raw accuracy reported via heartbeat — Step 12) |
+| 6 | **Location permission disabled** | Offline style + red badge | "Location permission removed · since 11:02" | `error` | ✅ heartbeat (Step 12) |
 | 7 | **Location update delayed** | Full colour + orange clock badge | "Delayed · last update 9 min ago" | `warning` | ✅ last_seen_at |
 | 8 | **Selected** | 56 dp, violet ring + lavender halo, name tag, top z-order | Panel in sheet | `primary` | — |
 | 9 | **Outside assigned area** | Normal status + red badge; area polygon drawn when selected | "Outside assigned area · 2.4 km away" | `error` | ❌ territories (U2) |
-| 10 | **Location sharing disabled** (employee logged out / tracking stopped in app) | No live marker; last position shown only in details | "Tracking stopped by employee · 15:40" | `error` | ❌ heartbeat (U3) |
+| 10 | **Location sharing disabled** (employee logged out / tracking stopped in app) | No live marker; last position shown only in details | "Tracking stopped by employee · 15:40" | `error` | ✅ heartbeat (Step 12) |
 | 11 | **Off duty** (added) | 50% opacity, hollow ring | "Off duty · last seen 18:05" | neutral | ✅ duty hours |
 | 12 | **Fake GPS detected** (added) | Status ring + red badge | "Fake GPS app detected · 13:22" | `error` | ✅ `mock_location` alert |
 
@@ -274,3 +272,19 @@ Each state lists **map**, **list/panel**, and **data requirement**.
 | Network error | Freshness pill → warning; snackbar "Couldn't refresh. Retrying…" (auto retry with backoff); markers stay with their ages |
 | Map failed to load (no Play Services / key error) | Solid fallback screen: list view of employees with status + "Map unavailable" banner; never a blank screen |
 | Location services of manager off | Only affects "my location" long-press → snackbar with "Turn on" action; nothing else changes |
+
+---
+
+## 11. Not in v1
+
+Positions arrive in ~3-min batches and the page polls every 30–60 s, so motion effects would animate guesses, not real movement.
+
+| Cut | Why |
+|---|---|
+| Marker glide / movement animation | Jumps every few minutes are the truth; a glide invents a path |
+| Heading arrow rotation | Bearing from a 3-min-old point is stale direction |
+| Live pulse on selected marker | Implies real-time, which the data isn't |
+| Focus mode (tilt 45–60°, 3D buildings, fade others) | Decoration; plain pan/zoom to the employee is enough |
+| Follow mode | Nothing moves between batches to follow |
+| Light + dark map styles | One light style only (02 §4.4) |
+| Clustering | ≤ 100 markers render fine without it (README A2) |

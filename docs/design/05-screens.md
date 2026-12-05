@@ -1,6 +1,33 @@
 # 5 — Screen-by-Screen Guidelines
 
-## Navigation map
+## Employee app screens (v1)
+
+Compose, single column, 16 dp margins, plain `background`, **no map, no glass**. Components = 04 numbers (e.g. 04§1 primary button). Shared states unless noted: **loading** 04§19, **empty** 04§20, **error** 04§21 + Retry, **offline** = top banner "Offline — saved, will upload" (data is queued in Room, never blocks the user).
+
+**Login** — phone + password (Step 4). 04§1 primary button, outlined fields 56 dp, show/hide password, `imePadding`. Loading: button spinner, fields disabled. Error: wrong credentials under field; 429 "Too many attempts"; network → 04§14 snackbar. Offline: button disabled + "Needs internet to sign in".
+
+**Change password** — forced on first login / after admin reset (Step 7). Current + new + confirm fields, rules hint, 04§1. Back disabled while forced. Error inline per field. Offline: disabled with note.
+
+**Consent / disclosure** — shown before any tracking (PLAN §12, `POST /consent`). Plain text card: what is tracked, when (duty hours only), why; link to `/privacy`. 04§1 "I agree", 04§2 "Sign out". Must scroll to end before Agree enables. Offline: Agree disabled.
+
+**Permissions onboarding** — order per Step 9 §9.14 (no background location): one card each for precise location (required), notifications, activity recognition, battery-optimisation exemption, maker autostart tips, GPS switched on (required). Card = why + 04§1 "Grant" → system dialog; granted shows tick + 04§7 badge. Permanently denied → "Open settings". Check-in stays blocked until the required ones are done.
+
+**Update required** — on 426 from API (Step 4). Full screen, no back: message + 04§1 "Download update" (APK link, Step 17). Nothing else reachable.
+
+**Home** — top: name + duty status 04§7 badge (Off duty / On duty / On break). Big 04§1 **Check in** → front-camera selfie → confirm → submit (Step 11); on duty it becomes **Check out** (GPS only, confirm 04§13) plus 04§2 **Start/End break** (break type sheet 04§12; tracking paused). Below: 2–3 04§8 tiles (today's distance, visits, duty time) and 04§1 "New visit". Banners for problems (GPS off, permission revoked, battery saver) with fix button. Loading: tile skeletons. Empty: tiles show 0 / "—". Offline: check-in/out still works (queued, trusted time), offline banner.
+
+**Visit report (3 steps)** — stepper header "1 Store · 2 Deal · 3 Proof", draft autosaved (Step 10). **Store**: search cached customers or "New store" form; location captured automatically. **Deal**: product picker from cached catalogue, qty rows, 04§15 chips for options. **Proof**: photos (camera only) + remarks → 04§1 "Submit". Back = previous step; leaving keeps draft. Errors inline per field; missing required step blocks Next. Offline: full flow works from cache, submit queues.
+
+**Visits list** — today/date 04§16, rows: store, time, 04§7 status badge (Queued / Sent / **Needs fix**). **Needs fix** pinned on top with server reason; tap → reopens the report at the failing step. Empty: "No visits yet" + "New visit". Offline: queued rows marked Queued.
+
+**Profile / settings** — name, employee ID, app version, last upload time, Change password, Privacy, Sign out (confirm 04§13; warns if queue not empty). M3 `ListItem` rows 56 dp. Offline: Sign out disabled while queue has items.
+
+---
+
+## Archived (manager native app, not in v1)
+
+Archived — not in v1 (admin is PWA, PLAN §10). Kept for reference; the Filament panel replaces these screens.
+### Navigation map
 
 ```
 Login
@@ -27,7 +54,7 @@ Top-level screens use a **large/medium top app bar** with title (`headlineMedium
 
 ---
 
-## 1. Login
+### 1. Login
 
 ```
 ┌──────────────────────────────┐
@@ -59,7 +86,7 @@ Top-level screens use a **large/medium top app bar** with title (`headlineMedium
 
 ---
 
-## 2. Dashboard (= Live tab, sheet in Team mode)
+### 2. Dashboard (= Live tab, sheet in Team mode)
 
 The dashboard is **not a separate page of cards** — it's the bottom sheet (phone) or side pane (tablet) of the Live map. Managers get the summary *and* the map in one place.
 
@@ -96,7 +123,7 @@ Sheet half-expanded (phone)
 
 ---
 
-## 3. Live employee tracking map
+### 3. Live employee tracking map
 
 Full specification in **03-map**. Summary:
 
@@ -109,7 +136,7 @@ Full specification in **03-map**. Summary:
 
 ---
 
-## 4. Employee list (Team tab)
+### 4. Employee list (Team tab)
 
 ```
 ┌──────────────────────────────┐
@@ -139,7 +166,7 @@ Full specification in **03-map**. Summary:
 
 ---
 
-## 5. Employee details
+### 5. Employee details
 
 ```
 ┌──────────────────────────────┐
@@ -180,7 +207,7 @@ Full specification in **03-map**. Summary:
 
 ---
 
-## 6. Employee route history
+### 6. Employee route history
 
 ```
 ┌──────────────────────────────┐
@@ -209,7 +236,7 @@ Full specification in **03-map**. Summary:
 
 ---
 
-## 7. Attendance overview
+### 7. Attendance overview
 
 ```
 ┌──────────────────────────────┐
@@ -233,7 +260,7 @@ Full specification in **03-map**. Summary:
 
 ---
 
-## 8. Daily activity summary
+### 8. Daily activity summary
 
 Shown inside Employee details (per employee, per day) and as a full screen from Reports for the **whole team**.
 
@@ -247,7 +274,7 @@ Shown inside Employee details (per employee, per day) and as a full screen from 
 
 ---
 
-## 9. Visit monitoring
+### 9. Visit monitoring
 
 ```
 ┌──────────────────────────────┐
@@ -271,7 +298,7 @@ Shown inside Employee details (per employee, per day) and as a full screen from 
 
 ---
 
-## 10. Alerts and notifications
+### 10. Alerts and notifications
 
 ```
 ┌──────────────────────────────┐
@@ -296,7 +323,7 @@ Shown inside Employee details (per employee, per day) and as a full screen from 
 
 ---
 
-## 11. Reports
+### 11. Reports
 
 | Aspect | Spec |
 |---|---|
@@ -309,7 +336,7 @@ Shown inside Employee details (per employee, per day) and as a full screen from 
 
 ---
 
-## 12. Profile and settings
+### 12. Profile and settings
 
 | Group (card) | Items |
 |---|---|

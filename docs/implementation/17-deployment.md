@@ -8,11 +8,11 @@ A. Collect      every account, credential and server requirement (17.2–17.4)
 B. Verify       CI green + automatic checks on the server (17.5)
       │  gate: `php artisan tracker:preflight` all green
 C. Deploy       first install (17.6), then smoke tests (17.7)
-      │  gate: smoke tests green → release Android app (17.8)
-D. Operate      updates, rollback (17.9), backups + restore (17.10)
+      │  gate: smoke tests green → release Android app (17.8, sideloaded APK)
+D. Operate      updates, rollback (17.9), backups + restore (17.10), monitoring (17.10)
 ```
 
-**Prerequisites:** Steps 1–15 built and `php artisan test` passing locally. Step 16 (website) is on hold, so the root domain shows the placeholder welcome page for now.
+**When:** do a **skeleton deploy right after Step 4** (login + `/ping` exist): 17.2 #1–6 + #10, 17.3, 17.5 Variables/Secrets, 17.6 steps 1–6 + 9 (roles, preflight, rclone once their code exists); the deploy's smoke test covers `/ping` and admin login. Host problems (SSH from GitHub, PHP version, docroot, cron, quotas) then show up in week 1, not at go-live. After that, tag a deploy after every finished step. Gates B–C in full (preflight all green, manual checks, APK to staff) once Steps 1–15 are built and `php artisan test` passes. Step 16 (website) is on hold, so the root domain shows the placeholder welcome page for now.
 
 ### How a deploy works
 
@@ -20,11 +20,11 @@ D. Operate      updates, rollback (17.9), backups + restore (17.10)
 PC: git tag v1.0.4 && git push origin v1.0.4
         │
 GitHub Actions (deploy.yml)
-  1. test   composer install, php artisan test, npm run build
+  1. test   destructive-migration check, composer install, php artisan test (MariaDB), npm run build
   2. pack   composer install --no-dev -o   (server needs no Composer, Node or Git)
   3. upload rsync backend/ → ~/tracker/releases/v1.0.4/
   4. .env   rendered from repo Variables + Secrets → ~/tracker/shared/.env
-  5. go     activate.sh: DB backup → down → migrate → optimize → switch `current` symlink → up
+  5. go     activate.sh: DB backup (only if migrations are pending) → down → migrate → optimize → switch `current` symlink → up
   6. check  scripts/smoke.sh against the live domains
             └─ fails? → automatic switch back to the previous release
 ```
@@ -35,11 +35,11 @@ Server layout:
 ~/tracker/
 ├── current -> releases/v1.0.4      ← all three docroots point to ~/tracker/current/public
 ├── releases/
-│   ├── v1.0.2/  v1.0.3/  v1.0.4/   ← last 5 kept; rollback = switch the symlink back
+│   ├── v1.0.2/  v1.0.3/  v1.0.4/   ← last 3 kept; rollback = switch the symlink back
 └── shared/
     ├── .env  .my.cnf               ← written by Actions, chmod 600
     └── storage/                    ← photos, selfies, logs, sessions (shared by all releases)
-~/backups/db-*.sql.gz               ← 14 days on the server; encrypted copy in GitHub (17.10)
+~/backups/db-*.sql.gz loc-*.sql.gz  ← last 7 on the server; encrypted off-site copy via rclone (17.10)
 ```
 
 ---
@@ -55,8 +55,8 @@ Server layout:
 | Photos (visits) | `shared/storage/app/public` → `public/storage` link | Step 8 |
 | Selfies | `shared/storage/app/private`, never web-reachable | Step 11 |
 | `vendor/` + built CSS / JS (`public/build`) | Built **by GitHub Actions**, uploaded | Shared hosting has no Node; Composer not needed on the server |
-| Scheduler (summaries, geocode, alerts, auto check-out, prune) | One cron line every minute | Steps 6, 11, 12 |
-| Android app | Release APK/AAB with `https://api.example.com/` | Play Store: Step 18 |
+| Scheduler (summaries, geocode, alerts, auto check-out, prune) | One cron line every minute (+ nightly `backup.sh`, 17.10) | Steps 6, 11, 12 |
+| Android app | Signed release APK with `https://api.example.com/`, sideloaded from `APK_URL` (17.8) | Play Store later (needs a card) |
 
 No queue worker is needed: nothing is queued (Step 12's email runs after the response). If a queued job is added later, add a `queue:work --stop-when-empty` cron.
 
@@ -73,7 +73,7 @@ Keep every value in a **password manager** (Bitwarden, 1Password…), never in G
 | 2 | **Hosting cPanel login** | Everything below | From the hosting provider's welcome email / client area |
 | 3 | **SSH access** (host, port, username, key) | Install, updates, artisan commands | cPanel → *SSH Access* → *Manage SSH Keys* → *Import Key* (paste your PC's `~/.ssh/id_ed25519.pub`, create with `ssh-keygen -t ed25519` if missing) → *Authorize*. Some hosts enable SSH only on request: open a ticket. Port is often 22 or 65002 |
 | 4 | **Database**: name, user, password, host | `DB_*` in `.env` | cPanel → *MySQL Database Wizard* → create DB, create user (generate a strong password), give **All privileges**. cPanel prefixes names (`cpuser_tracker`). Host is usually `localhost` |
-| 5 | **SSL certificates** for all three domains | HTTPS (required by Android, PWA, Maps) | cPanel → *SSL/TLS Status* → *Run AutoSSL* (free) after DNS points to the host. Or Cloudflare (#12) |
+| 5 | **SSL certificates** for all three domains | HTTPS (required by Android, PWA, Maps) | cPanel → *SSL/TLS Status* → *Run AutoSSL* (free) after DNS points to the host. Or Cloudflare (#15) |
 | 6 | **Email account for sending** (SMTP host, port, user, password, from address) | Critical alert emails (Step 12), Nominatim contact address (Step 6), staff password reset | cPanel → *Email Accounts* → create `noreply@example.com` → *Connect Devices* shows SMTP host / port (465 SSL or 587 TLS). Or a mail service (Zoho, Brevo) if the host's mail lands in spam |
 | 7 | **Google Maps JavaScript API key** *(optional — card needed)* | Admin live map (Step 14) | [console.cloud.google.com](https://console.cloud.google.com) → create project → *Billing* → link a billing account (card needed; usage stays in the free cap) → *APIs & Services* → *Library* → enable **Maps JavaScript API** → *Credentials* → *Create API key* → *Restrict*: HTTP referrers `https://admin.example.com/*`, API restriction = Maps JavaScript API |
 | 8 | **Google Map ID** (vector) *(optional)* | Admin live map styling | Google Cloud → *Google Maps Platform* → *Map Management* → *Create Map ID* → type *JavaScript*, *Vector*. Optional: *Map Styles* → create light + dark style → attach to the Map ID |
@@ -82,23 +82,29 @@ Keep every value in a **password manager** (Bitwarden, 1Password…), never in G
 | 11 | **Office location** (lat, lng, radius) | Attendance distance from office (Step 11) | Google Maps → right-click the office → click the coordinates to copy. Radius: 200 m default |
 | 12 | **First Super Admin** (name, email, strong password) | First login to the admin panel (Step 7) | Decide who. Created on the server with `php artisan tracker:create-admin`; 2FA set up at first login with Google Authenticator / Microsoft Authenticator |
 | 13 | **Android release keystore** (file, store password, key alias, key password) | Signing the release app; **every future update must use the same key** | Android Studio → *Build* → *Generate Signed App Bundle / APK* → *Create new…* Store the `.jks` file + passwords in the password manager **and** an offline backup. Losing it = can't update the installed app |
+| 14 | **Company cloud drive** for off-site backups (Google Drive / OneDrive of a company account, ~15 GB free) | Encrypted nightly copy of DB + photos + selfies (17.10) | Use a company-owned account, not a personal one. Authorize rclone once (17.10 *Off-site copy*). Alternative: host's JetBackup **only if** the host confirms in writing how many days it keeps and that restores are self-service |
 
 Without #7–#9 the app works fully; only the admin live map shows "Map not set up yet" (Step 14). Add the key any time later: set the secret/variable (17.5) and re-run the deploy.
+
+App settings to decide (no account needed, values go to 17.5 Variables): `MIN_APP_VERSION` (0 = off, 1 at first release), `APK_URL` (where staff download the APK, 17.8), `PRIVACY_VERSION` (version of the `/privacy` notice, Step 4 §4.2).
 
 ### Optional now
 
 | # | Item | When | How |
 |---|---|---|---|
-| 14 | Cloudflare account | If you want DNS + SSL + CDN in front of the host | [dash.cloudflare.com](https://dash.cloudflare.com) → *Add site* → change nameservers at the registrar → SSL mode **Full (strict)** → *Origin Certificates* → install on the host. Then also do 17.6 step 9 (trusted proxies) |
-| 15 | GitHub account access for the person deploying | Seeing releases / tags | Repo → *Settings* → *Collaborators* |
+| 15 | Cloudflare account | If you want DNS + SSL + CDN in front of the host | [dash.cloudflare.com](https://dash.cloudflare.com) → *Add site* → change nameservers at the registrar → SSL mode **Full (strict)** → *Origin Certificates* → install on the host. Then also do 17.6 step 8 (trusted proxies) |
+| 16 | GitHub account access for the person deploying | Seeing releases / tags | Repo → *Settings* → *Collaborators* |
+| 17 | **healthchecks.io** (free, no card) — recommended | Alarm when the scheduler or the nightly backup stops | [healthchecks.io](https://healthchecks.io) → create 2 checks: `summarize` (period 10 min, grace 10 min) and `backup` (period 1 day, grace 2 h) → copy their ping URLs into `HC_SUMMARIZE_URL` / `HC_BACKUP_URL` (17.5). Email integration on |
+| 18 | **UptimeRobot** (free, no card) — recommended | Alarm when the site is down | [uptimerobot.com](https://uptimerobot.com) → HTTP(s) monitor `https://api.example.com/ping`, keyword `"ok":true`, every 5 min, alert by email |
+| 19 | Firebase **Crashlytics** — optional | App crash reports | Only if wanted: Firebase project → Android app → `google-services.json` + Crashlytics Gradle plugin. Not required for v1 |
 
 ### Not needed yet (later steps)
 
 | Item | Step |
 |---|---|
-| Cloudflare **Turnstile** keys | Step 16 website forms (on hold) |
-| Firebase project / `google-services.json` | Push notifications (not planned yet) |
-| Google Play Console ($25) | Step 18 |
+| Cloudflare **Turnstile** keys | Step 16 (website forms + QR store review, deferred) — not in v1 |
+| Firebase project / `google-services.json` | Only with Crashlytics (#19). No FCM push in v1 |
+| Google Play Console ($25, card) | Later. Then also the Play **Foreground Service (location)** declaration (17.8) |
 | Maps SDK for **Android** key | Only if the employee app gets a map |
 
 ---
@@ -109,15 +115,31 @@ Without #7–#9 the app works fully; only the admin live map shows "Map not set 
 |---|---|---|
 | PHP | **8.2+** (8.3 preferred), per domain | cPanel → *MultiPHP Manager* or *Select PHP Version* |
 | PHP extensions | ctype, curl, dom, fileinfo, filter, gd, hash, mbstring, openssl, pcre, pdo, pdo_mysql, session, tokenizer, xml, zip, **bcmath, intl** | *Select PHP Version* → *Extensions* |
-| PHP limits | `upload_max_filesize` ≥ 10M, `post_max_size` ≥ 40M, `max_file_uploads` ≥ 12, `memory_limit` ≥ 256M, `max_execution_time` ≥ 60 | *MultiPHP INI Editor* (per domain: set for all three) |
+| PHP limits | See *Upload limits* below | *MultiPHP INI Editor* (per domain: set for all three) |
 | `proc_open` / `exec` | Not disabled (Composer and some artisan commands need them) | *Select PHP Version* → *Options* → `disable_functions` |
 | Database | MySQL 8 or MariaDB 10.6+ | cPanel home → *Server information* |
 | Composer, Node, Git | **Not needed** on the server: GitHub Actions builds `vendor/` and `public/build` | — |
 | SSH from GitHub Actions | Key login allowed from outside (some hosts firewall unknown IPs) | 17.6 step 5 tests it |
 | Subdomains with custom document root | `admin.` and `api.` → `tracker/current/public` | cPanel → *Domains* → *Create a New Domain* (uncheck "share document root", set root) |
 | Cron | Every minute allowed | cPanel → *Cron Jobs*. Some hosts allow every 5 min only: tell the host or accept 5-min delay on alerts |
-| Disk | ≥ 10 GB free (photos, selfies, location rows) | cPanel home → *Disk usage* |
-| Outbound HTTPS | To `nominatim.openstreetmap.org` (Step 6) | `curl -I https://nominatim.openstreetmap.org` over SSH |
+| Disk | ≥ 10 GB free (photos, selfies, location rows, 7 local dumps) | cPanel home → *Disk usage* |
+| **Database size quota** | `locations` at 90 days / 10 s ≈ **0.65 / 1.6 / 3.2 GB** for 20 / 50 / 100 employees; ask for ≥ 2× that (e.g. 3 GB for 20–50). Some hosts cap a DB at 1 GB or count it in disk | Ask the host; cPanel → *MySQL Databases* shows current size |
+| **Inode quota** (file count) | ≥ 250k. Every photo/selfie is a file; each release (`vendor/`) is ~15k files × `KEEP_RELEASES` 3 | cPanel home → *File usage* / ask the host |
+| Outbound HTTPS | To `nominatim.openstreetmap.org` (Step 6), `hc-ping.com`, the backup cloud drive | `curl -I https://nominatim.openstreetmap.org` over SSH |
+
+### Upload limits
+
+The one place for these numbers; other steps say "17 §17.3 limits table". Set them for all three domains.
+
+| Setting | Value | Why |
+|---|---|---|
+| `upload_max_filesize` | `2M` | One photo/selfie; the app resizes to ≤ 1024 KB |
+| `post_max_size` | `16M` | One visit: up to **10 photos × ≤ 1024 KB** + form fields |
+| `max_file_uploads` | `20` | 10 photos with headroom |
+| `memory_limit` | `256M` | Image checks, Excel export |
+| `max_execution_time` | `60` | Exports, uploads on slow mobile networks |
+
+Server validation uses `max:1024` (KB) per photo, at most 10 per visit.
 
 ---
 
@@ -136,7 +158,9 @@ Fill in (values go to the password manager, ticks go here):
 - [ ] 11 Office location lat / lng / radius
 - [ ] 12 Super Admin person + email decided
 - [ ] 13 Android keystore created and backed up twice
-- [ ] `APP_KEY` generated, `BACKUP_PASSPHRASE` generated (17.5)
+- [ ] 14 Company cloud drive for backups (or JetBackup retention confirmed in writing)
+- [ ] 17–18 healthchecks.io + UptimeRobot checks created (recommended)
+- [ ] `APP_KEY` generated (17.5), `BACKUP_PASSPHRASE` generated (17.10)
 - [ ] All GitHub Variables + Secrets set (17.5)
 - [ ] Server requirements 17.3 all OK
 
@@ -146,7 +170,7 @@ Fill in (values go to the password manager, ticks go here):
 
 ### CI
 
-Every deploy runs `php artisan test` and `npm run build` on GitHub before anything reaches the server; a red test stops the deploy. Run them on your PC before tagging too:
+Every deploy runs `php artisan test` (against a MariaDB service container, same version as the host) and `npm run build` on GitHub before anything reaches the server, plus the destructive-migration check (17.9); a red step stops the deploy. Run them on your PC before tagging too:
 
 ```bash
 cd backend
@@ -176,13 +200,18 @@ gh secret set SSH_PRIVATE_KEY < ~/.ssh/tracker_actions
 | `DEPLOY_PATH` | `/home/cpuser/tracker` | Server layout (absolute path) |
 | `PHP_BIN` | `/opt/cpanel/ea-php83/root/usr/bin/php` | All artisan calls (`which php` is often the wrong version) |
 | `PHP_VERSION` | `8.3` | CI build — **must match the server**, also set `config.platform.php` in `composer.json` |
-| `KEEP_RELEASES` | `5` | Releases kept for rollback (~150 MB each) |
+| `KEEP_RELEASES` | `3` | Releases kept for rollback (~150 MB, ~15k inodes each) |
 | `WEB_DOMAIN` / `ADMIN_DOMAIN` / `API_DOMAIN` | `example.com` / `admin.example.com` / `api.example.com` | `.env`, smoke test |
 | `DB_CONNECTION` / `DB_HOST` / `DB_PORT` / `DB_DATABASE` | `mysql` / `localhost` / `3306` / `cpuser_tracker` | `.env` |
 | `MAIL_HOST` / `MAIL_PORT` / `MAIL_SCHEME` / `MAIL_FROM_ADDRESS` | `mail.example.com` / `465` / `smtps` / `noreply@example.com` | `.env` |
 | `OFFICE_LAT` / `OFFICE_LNG` / `OFFICE_RADIUS_M` / `OFFICE_REQUIRED` | `22.5726` / `88.3639` / `200` / `false` | `.env` (lat/lng optional) |
 | `ALERT_EMAIL_CRITICAL` | `false` | `.env` |
 | `GOOGLE_MAPS_MAP_ID` | *(empty until Google billing exists)* | `.env` — **optional** |
+| `MIN_APP_VERSION` | `0` until the first release, then `1` | `.env` — lowest app `versionCode` the API accepts (default `0` = off); below it every API call returns **426** with `APK_URL` (Step 4). Raise it to force an update (17.8) |
+| `APK_URL` | `https://example.com/storage/app/tracker.apk` | `.env` — where the app sends users for the update (17.8) |
+| `PRIVACY_VERSION` | `2026-12-05` | `.env` — `tracker.privacy_version` (Step 4), the `/privacy` notice version; bump when the notice changes → app asks for consent again. Empty = Step 4's default |
+| `HC_SUMMARIZE_URL` / `HC_BACKUP_URL` | `https://hc-ping.com/…` | `.env` — healthchecks.io pings (17.2 #17). Empty = no ping |
+| `LOG_MAIL_TO` | `you@example.com` | `.env` — `critical` log entries are emailed here (17.10 *Monitoring*). Empty = off |
 
 **Secrets** (write-only, masked in logs):
 
@@ -194,7 +223,6 @@ gh secret set SSH_PRIVATE_KEY < ~/.ssh/tracker_actions
 | `DB_USERNAME` / `DB_PASSWORD` | 17.2 #4 | |
 | `MAIL_USERNAME` / `MAIL_PASSWORD` | 17.2 #6 | |
 | `GOOGLE_MAPS_JS_KEY` | 17.2 #7 | **Optional.** Empty = live map shows "Map not set up yet", nothing else affected |
-| `BACKUP_PASSPHRASE` | Password manager → generate 32+ chars | Encrypts off-site DB backups (17.10). Lose it = those backups are unreadable |
 
 Rules:
 - Secret values must **not contain `'` or a line break** (the deploy refuses them). Generate passwords without `'`.
@@ -232,8 +260,10 @@ class Preflight extends Command
             $this->check("ext-$ext", extension_loaded($ext));
         }
 
-        $this->check('upload_max_filesize ≥ 10M', $this->bytes(ini_get('upload_max_filesize')) >= 10 << 20, ini_get('upload_max_filesize'));
-        $this->check('post_max_size ≥ 40M', $this->bytes(ini_get('post_max_size')) >= 40 << 20, ini_get('post_max_size'));
+        // Values: 17 §17.3 limits table
+        $this->check('upload_max_filesize ≥ 2M', $this->bytes(ini_get('upload_max_filesize')) >= 2 << 20, ini_get('upload_max_filesize'));
+        $this->check('post_max_size ≥ 16M', $this->bytes(ini_get('post_max_size')) >= 16 << 20, ini_get('post_max_size'));
+        $this->check('max_file_uploads ≥ 20', (int) ini_get('max_file_uploads') >= 20, ini_get('max_file_uploads'));
         $this->check('memory_limit ≥ 256M', ini_get('memory_limit') === '-1' || $this->bytes(ini_get('memory_limit')) >= 256 << 20, ini_get('memory_limit'));
 
         $this->check('APP_ENV=production', app()->isProduction(), config('app.env'));
@@ -250,7 +280,9 @@ class Preflight extends Command
         $maps = filled(config('services.google_maps.js_key')) && filled(config('services.google_maps.map_id'));
         $this->line($maps ? '<info>✓</info> Google Maps key + Map ID set'
             : '<comment>! Google Maps key / Map ID empty (optional): live map shows "Map not set up yet", everything else works</comment>');
-        $this->check('Office location set', config('attendance.office') !== null, 'optional, but distance-from-office needs it');
+        // Warning only: attendance works without it, just no distance-from-office
+        $this->line(config('attendance.office') !== null ? '<info>✓</info> Office location set'
+            : '<comment>! Office location not set (optional): no distance-from-office on check-in</comment>');
 
         try {
             DB::select('select 1');
@@ -321,7 +353,7 @@ class Preflight extends Command
 }
 ```
 
-Run it on the server after the first deploy and after any server change: `cd ~/tracker/current && $PHP artisan tracker:preflight` (everything must pass, except "Scheduler" until cron has run for 5 minutes).
+Run it on the server after the first deploy and after any server change: `cd ~/tracker/current && $PHP artisan tracker:preflight` (everything must pass, except "Scheduler" until cron has run for 5 minutes; `!` lines are warnings, not failures).
 
 > `ponytail:` checks config presence, not that the Google key works. The key (if set) is checked by opening the Live map (17.7).
 
@@ -342,10 +374,15 @@ Replace `example.com`, `cpuser`, `PORT`, `host` with real values. Find the PHP 8
    echo 'Coming soon' > ~/tracker/releases/_init/public/index.html
    ln -sfn ~/tracker/releases/_init ~/tracker/current
    ```
-3. **Domains in cPanel**: root domain docroot and the two subdomains → `tracker/current/public`. If the root domain is locked to `public_html`: `rm -rf ~/public_html && ln -s ~/tracker/current/public ~/public_html` (only on a fresh account; check it's empty first). Opening any domain now shows "Coming soon".
+3. **Domains in cPanel**: root domain docroot and the two subdomains → `tracker/current/public`. If the root domain is locked to `public_html`, **ask the host first** whether `public_html` may be a symlink (some hosts' security tools, AutoSSL or backups break on it). If yes, on a fresh, empty account: `rm -rf ~/public_html && ln -s ~/tracker/current/public ~/public_html`. If no (or unsure), keep a real `public_html` with two small files:
+   ```php
+   <?php // ~/public_html/index.php
+   require __DIR__.'/../tracker/current/public/index.php';
+   ```
+   plus a copy of `backend/public/.htaccess` in `~/public_html/`. Static files (`/build`, `/storage`, PWA icons) then need `ln -s ~/tracker/current/public/{build,storage,favicon.ico} ~/public_html/` (re-check after Step 13 adds PWA files). Opening any domain now shows "Coming soon" (the fallback shows it only after the first release).
 4. **SSL**: cPanel → *SSL/TLS Status* → *Run AutoSSL*. All three domains must show a valid certificate.
-5. **GitHub**: Variables + Secrets from 17.5 filled. Workflows from 17.9 and 17.10 and the scripts in `backend/deploy/` committed on `main`. Test SSH from Actions: repo → *Actions* → *Backup* → *Run workflow* fails at the backup step (no release yet) but must **pass the "SSH config" step**. If SSH times out, the host's firewall blocks GitHub's IPs: open a ticket ("allow SSH key login from GitHub Actions").
-6. **First release**: `git tag v1.0.0 && git push origin v1.0.0` → *Actions* → *Deploy* turns green (tests, upload, migrate, smoke). Every domain now serves the real app.
+5. **GitHub**: Variables + Secrets from 17.5 filled. `deploy.yml` (17.9) and the scripts in `backend/deploy/` committed on `main`.
+6. **First release**: `git tag v1.0.0 && git push origin v1.0.0` → *Actions* → *Deploy* turns green (tests, upload, migrate, smoke). Every domain now serves the real app. If the "SSH config" step times out, the host's firewall blocks GitHub's IPs: open a ticket ("allow SSH key login from GitHub Actions").
 7. **Roles + first admin** (once):
    ```bash
    cd ~/tracker/current
@@ -354,16 +391,17 @@ Replace `example.com`, `cpuser`, `PORT`, `host` with real values. Find the PHP 8
    $PHP artisan db:seed --class=RoleSeeder --force
    $PHP artisan tracker:create-admin                    # Step 7
    ```
-   Don't run the demo seeders (Step 3 sample employees) in production.
+   Don't run the demo seeders (Step 3 sample employees) in production. Shield args and Filament MFA route names in Step 7 are unverified: check them against the installed Filament/Shield version (`php artisan list shield`, `php artisan route:list --path=admin`).
 8. **Cloudflare only**: trust its proxy so HTTPS and client IPs are correct — `bootstrap/app.php` → `->withMiddleware(fn (Middleware $m) => $m->trustProxies(at: '*'))`. Commit, tag `v1.0.1`, push.
 9. **Cron** (cPanel → *Cron Jobs*):
    ```
    * * * * * cd ~/tracker/current && /opt/cpanel/ea-php83/root/usr/bin/php artisan schedule:run >> /dev/null 2>&1
-   30 2 * * * bash ~/tracker/current/deploy/backup.sh ~/tracker >> /dev/null 2>&1
+   30 2 * * * bash ~/tracker/current/deploy/backup.sh ~/tracker --daily >> ~/backups/backup.log 2>&1
    ```
    `cd ~/tracker/current` follows the symlink at every run, so the cron never needs editing after a deploy.
 10. **Preflight**: `cd ~/tracker/current && $PHP artisan tracker:preflight --mail=you@example.com` (wait 5 min after the cron for "Scheduler").
-11. **Backups**: run *Actions* → *Backup* → *Run workflow* once, download the artifact and **test a restore** (17.10) before real data arrives.
+11. **Backups**: set up rclone (17.10 *Off-site copy*), run `bash ~/tracker/current/deploy/backup.sh ~/tracker --daily` once, check the files arrived on the cloud drive and **test a restore** (17.10) before real data arrives.
+12. **Monitoring**: UptimeRobot monitor on `https://api.example.com/ping`; healthchecks.io checks turn green within 10 min (summarize) / after the next 02:30 run (backup).
 
 ### No SSH?
 
@@ -397,9 +435,11 @@ check "API ping"                   '*"ok":true*'  "$(curl -s https://api.$D/ping
 check "Admin redirects to login"   '302'          "$(code https://admin.$D/)"
 check "Admin login page"           '200'          "$(code https://admin.$D/login)"
 check "Website home"               '200'          "$(code https://$D/)"
+check "Privacy notice (Step 4)"    '200'          "$(code https://$D/privacy)"
 check "Ping not on admin domain"   '404'          "$(code https://admin.$D/ping)"
 check "HTTP → HTTPS (admin)"       '30[178]'      "$(code http://admin.$D/)"
 check ".env not reachable"         '40[34]'       "$(code https://$D/.env)"   # proves docroot = current/public
+[[ -f backend/public/admin.webmanifest ]] &&      # skipped in skeleton deploys before Step 13
 check "PWA manifest (Step 13)"     '200'          "$(code https://admin.$D/admin.webmanifest)"
 
 exit $fail
@@ -411,17 +451,19 @@ If "HTTP → HTTPS" fails: cPanel → *Domains* → toggle **Force HTTPS Redirec
 
 | Check | Expected |
 |---|---|
-| Log in as Super Admin | 2FA setup, then dashboard |
+| Log in as Super Admin | 2FA setup, then dashboard (MFA routes: verify against the installed Filament version) |
 | Create a Manager staff account and a test field employee | Both work; manager sees only allowed menus |
 | Live map | With key: map loads, no "Map unavailable". Without key: "Map not set up yet" panel, list still updates |
 | Install the release app on a real phone (17.8), log in as the test employee, check in, walk 5 min | Point appears on the live map within ~3 min; Step 12 heartbeat shows phone status |
-| Submit a test visit with photos | Photos visible in the admin; QR review link opens on the website domain |
+| Submit a test visit with photos | Photos visible in the admin (QR store review is deferred to Step 16) |
 | 10 min later | Distance & time shows the test day (scheduler works); stop addresses filled (Nominatim works) |
 | Delete / deactivate the test employee and test data | Clean start for real users |
 
 ---
 
-## 17.8 Android release (pointing to production)
+## 17.8 Android release (sideloaded APK)
+
+v1 is **not on the Play Store**: staff install a signed APK from `APK_URL`. No background-location permission, so no Play declaration is needed now.
 
 1. `android/app/build.gradle.kts` → `release` `API_URL` = `https://api.<real-domain>/` (Step 9 already has the field).
 2. Signing, kept out of Git — `android/keystore.properties` (gitignored):
@@ -445,8 +487,18 @@ If "HTTP → HTTPS" fails: cPanel → *Domains* → toggle **Force HTTPS Redirec
        buildTypes { release { signingConfig = signingConfigs.getByName("release") /* + existing lines */ } }
    }
    ```
-3. Build: `./gradlew assembleRelease` (APK for direct install on staff phones now) — `bundleRelease` (AAB) is for the Play Store in Step 18.
-4. Install on 1–2 test phones first (17.7), then on all staff phones. Bump `versionCode` for every new build.
+
+### Every app release
+
+1. **Bump** `versionCode` (+1, always) and `versionName` (e.g. `1.0.4`) in `android/app/build.gradle.kts`. Commit, tag `android-v1.0.4` (not `v*`, so no server deploy).
+2. **Build** the signed APK: `cd android && ./gradlew assembleRelease` → `app/build/outputs/apk/release/app-release.apk`. Check the signature: `apksigner verify --print-certs app-release.apk` (same SHA-256 as every earlier release).
+3. **Upload** to `APK_URL`: `scp -P PORT app-release.apk cpuser@host:tracker/shared/storage/app/public/app/tracker.apk` (served as `https://example.com/storage/app/tracker.apk`; create the `app/` folder once). Keep the previous APK as `tracker-<old versionName>.apk` for a quick downgrade.
+4. **Test** on 1–2 phones: install over the old version (data and login stay), log in, check in, one visit.
+5. **Roll out**: tell staff to open the link and install. **First release:** set `MIN_APP_VERSION` to `1` (default `0` = check off). **Forced update** (old app must stop): raise the `MIN_APP_VERSION` variable to the new `versionCode` → re-run the deploy (17.5 *Rules*). Older apps then get **426** and show "Update required" with `APK_URL` (Step 4). Raise it only after step 4 passed.
+
+**Before the first release, and once a quarter:** check Google's **Android developer verification** for sideloaded apps (rollout 2026–27). Once it applies in India, certified phones only install APKs from a verified developer: register the company and the package `com.tracker.field` with the release key's certificate in time, or installs fail.
+
+**Play Store later** (needs a card, $25): build `./gradlew bundleRelease` (AAB) with the same key (Play App Signing), fill the Play Console **Foreground Service (location)** declaration + demo video, the Data safety form and the privacy policy URL (`https://example.com/privacy`).
 
 ---
 
@@ -468,11 +520,11 @@ Tags are the only way to production: pushing to `main` deploys nothing. Use `vMA
 | Bad release, **smoke test caught it** | Nothing: Actions already switched back to the previous release and the run is red. Fix, tag a new version |
 | Bad release found later, **no destructive migration** | *Actions* → *Deploy* → *Run workflow* → tag `v1.0.3` (or `gh workflow run deploy.yml -f tag=v1.0.3`). Release still on the server → no build, just the symlink switch (~30 s) |
 | Older than the last `KEEP_RELEASES` | Same command: Actions rebuilds that tag from Git and deploys it (~4 min) |
-| Bad release **broke data** | Roll back the code as above, then restore the DB backup taken just before that deploy (17.10 *Restore*) |
+| Bad release **broke data** | Roll back the code as above, then restore the DB backup taken just before that deploy (made only when the release had migrations; otherwise last night's) (17.10 *Restore*) |
 
 Downtime per deploy is only `migrate` + `optimize` (seconds, maintenance page with `Retry-After`). Phones queue points offline, so nothing is lost.
 
-**Migration rule** (makes rollback safe without restoring): a release may only **add** tables/columns/indexes. Renaming or dropping happens one release **later**, after no live code uses the old name. Old code ignores new columns, so switching back is always safe.
+**Migration rule** (makes rollback safe without restoring): a release may only **add** tables/columns/indexes. Renaming or dropping happens one release **later**, after no live code uses the old name. Old code ignores new columns, so switching back is always safe. CI enforces it: a new migration whose `up()` contains `dropColumn`, `renameColumn`, `dropIfExists` or `->change()` fails the deploy, unless a commit since the previous tag has `[destructive-migration]` in its message (then take a manual backup first and accept that rollback needs a restore).
 
 ### `.github/workflows/deploy.yml`
 
@@ -504,6 +556,12 @@ jobs:
   deploy:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    services:
+      db:                                # tests run on the same engine as production
+        image: mariadb:10.11             # = host version (17.3); mysql:8.0 if the host runs MySQL
+        env: { MARIADB_ROOT_PASSWORD: root, MARIADB_DATABASE: testing }
+        ports: ['3306:3306']
+        options: --health-cmd="healthcheck.sh --connect" --health-interval=5s --health-retries=10
     steps:
       - name: Check tag
         run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Tag must look like v1.2.3"; exit 1; }'
@@ -511,6 +569,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+          fetch-depth: 0                 # tags + history for the migration check
 
       - name: SSH config
         env:
@@ -532,7 +591,7 @@ jobs:
         if: steps.there.outputs.exists == 'no'
         with:
           php-version: ${{ vars.PHP_VERSION }}
-          extensions: bcmath, intl, gd, zip, pdo_sqlite
+          extensions: bcmath, intl, gd, zip, pdo_mysql
           coverage: none
 
       - uses: actions/setup-node@v4
@@ -542,9 +601,27 @@ jobs:
           cache: npm
           cache-dependency-path: backend/package-lock.json
 
+      - name: No destructive migrations (unless marked)
+        if: steps.there.outputs.exists == 'no'
+        run: |
+          PREV=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null) || exit 0   # first release
+          bad=0
+          for f in $(git diff --name-only --diff-filter=A "$PREV" "$TAG" -- backend/database/migrations); do
+            awk '/function down/{exit} 1' "$f" | grep -nE 'dropColumn|renameColumn|dropIfExists|->change\(\)' && { echo "::warning::$f"; bad=1; }
+          done
+          [[ $bad == 0 ]] || git log --format=%B "$PREV..$TAG" | grep -F '[destructive-migration]' >/dev/null \
+            || { echo "::error::Destructive migration since $PREV (17.9 Migration rule). Add [destructive-migration] to a commit message if intended."; exit 1; }
+
       - name: Test and build
         if: steps.there.outputs.exists == 'no'
         working-directory: backend
+        env:                             # MariaDB service above; real env wins over .env
+          DB_CONNECTION: mariadb
+          DB_HOST: 127.0.0.1
+          DB_PORT: 3306
+          DB_DATABASE: testing
+          DB_USERNAME: root
+          DB_PASSWORD: root
         run: |
           composer install --no-interaction --no-progress
           cp .env.example .env && php artisan key:generate
@@ -589,6 +666,12 @@ jobs:
           OFFICE_RADIUS_M: ${{ vars.OFFICE_RADIUS_M }}
           OFFICE_REQUIRED: ${{ vars.OFFICE_REQUIRED }}
           ALERT_EMAIL_CRITICAL: ${{ vars.ALERT_EMAIL_CRITICAL }}
+          MIN_APP_VERSION: ${{ vars.MIN_APP_VERSION }}
+          APK_URL: ${{ vars.APK_URL }}
+          PRIVACY_VERSION: ${{ vars.PRIVACY_VERSION }}
+          HC_SUMMARIZE_URL: ${{ vars.HC_SUMMARIZE_URL }}
+          HC_BACKUP_URL: ${{ vars.HC_BACKUP_URL }}
+          LOG_MAIL_TO: ${{ vars.LOG_MAIL_TO }}
         run: |
           for v in "$APP_KEY" "$DB_USERNAME" "$DB_PASSWORD" "$MAIL_USERNAME" "$MAIL_PASSWORD" "$GOOGLE_MAPS_JS_KEY"; do
             [[ $v != *"'"* && $v != *$'\n'* ]] || { echo "::error::A secret contains ' or a line break"; exit 1; }
@@ -608,7 +691,9 @@ jobs:
           WEB_DOMAIN=$WEB_DOMAIN
           ADMIN_DOMAIN=$ADMIN_DOMAIN
           API_DOMAIN=$API_DOMAIN
-          LOG_CHANNEL=daily
+          LOG_CHANNEL=stack
+          LOG_STACK=daily${LOG_MAIL_TO:+,critical_mail}
+          LOG_MAIL_TO=$LOG_MAIL_TO
           LOG_LEVEL=warning
           DB_CONNECTION=${DB_CONNECTION:-mysql}
           DB_HOST=${DB_HOST:-localhost}
@@ -635,6 +720,11 @@ jobs:
           OFFICE_RADIUS_M=${OFFICE_RADIUS_M:-200}
           OFFICE_REQUIRED=${OFFICE_REQUIRED:-false}
           ALERT_EMAIL_CRITICAL=${ALERT_EMAIL_CRITICAL:-false}
+          MIN_APP_VERSION=${MIN_APP_VERSION:-0}
+          APK_URL=$APK_URL
+          ${PRIVACY_VERSION:+PRIVACY_VERSION=$PRIVACY_VERSION}
+          HC_SUMMARIZE_URL=$HC_SUMMARIZE_URL
+          HC_BACKUP_URL=$HC_BACKUP_URL
           EOF
           printf "[client]\nuser='%s'\npassword='%s'\nhost=%s\nport=%s\n" \
             "$DB_USERNAME" "$DB_PASSWORD" "${DB_HOST:-localhost}" "${DB_PORT:-3306}" > my.cnf
@@ -666,11 +756,11 @@ GitHub emails the person who pushed the tag when a run fails. Free plan: 2,000 A
 
 ```bash
 #!/usr/bin/env bash
-# Usage: activate.sh <base> <tag>     env: PHP (php binary), KEEP (releases kept, default 5), SKIP_BACKUP=1
+# Usage: activate.sh <base> <tag>     env: PHP (php binary), KEEP (releases kept, default 3), SKIP_BACKUP=1
 # Makes releases/<tag> the live site. Run by GitHub Actions; safe to run by hand.
 set -euo pipefail
 BASE=${1:?base dir}; TAG=${2:?tag}
-PHP=${PHP:-php}; KEEP=${KEEP:-5}
+PHP=${PHP:-php}; KEEP=${KEEP:-3}
 REL="$BASE/releases/$TAG"
 [[ -f "$REL/artisan" ]] || { echo "No release at $REL"; exit 1; }
 
@@ -680,7 +770,10 @@ rm -rf "$REL/storage" && ln -sfn "$BASE/shared/storage" "$REL/storage"
 ln -sfn "$BASE/shared/storage/app/public" "$REL/public/storage"
 
 cd "$REL"
-[[ ${SKIP_BACKUP:-} == 1 ]] || echo "Backup: $(bash "$REL/deploy/backup.sh" "$BASE")"
+# Dump only when this release changes the schema (no `locations` rows: append-only, see backup.sh)
+if [[ ${SKIP_BACKUP:-} != 1 ]] && $PHP artisan migrate:status --pending 2>/dev/null | grep -q Pending; then
+  echo "Backup: $(bash "$REL/deploy/backup.sh" "$BASE")"
+fi
 $PHP artisan down --retry=30 || true
 trap '$PHP "$REL/artisan" up' EXIT               # site comes back even if a step fails
 $PHP artisan migrate --force
@@ -714,90 +807,71 @@ test "$(readlink $B/current)" = "$B/releases/v2" && test ! -d $B/releases/v1 && 
 
 ---
 
-## 17.10 Backups and restore
+## 17.10 Backups, restore and monitoring
+
+**One backup path: a server cron** (17.6 step 9) runs `backup.sh --daily`, which dumps the DB and pushes an **encrypted** copy of DB + photos + selfies to the company cloud drive with `rclone` (17.2 #14). Not a GitHub workflow: Actions artifacts are capped at 500 MB for the whole repo, `locations` alone grows past that, and photos can't go there at all. One script on the server covers everything; healthchecks.io is its alarm.
 
 | What | How | Where | Kept |
 |---|---|---|---|
-| Database, before every deploy | `activate.sh` → `backup.sh` | Server `~/backups` | 14 days |
-| Database, daily | Cron 02:30 (17.6 step 9) | Server `~/backups` | 14 days |
-| Database, **off-site**, daily | `backup.yml` workflow: fresh dump, **encrypted**, stored as a GitHub artifact | GitHub *Actions* → *Backup* run → *Artifacts* | 7 days |
-| Photos + selfies (`shared/storage/app`) | Weekly from your PC: `rsync -az -e "ssh -p PORT" cpuser@host:tracker/shared/storage/app/ ~/tracker-backup/storage/` | Your PC / company drive | Your choice |
-| `.env` values, keystore, passwords | Password manager (`.env` is rebuilt from GitHub on every deploy) | — | — |
-| Host's own backups (JetBackup etc.) | Turn on if offered | Host | Extra safety, never the only copy |
+| Database, before a deploy **with pending migrations** | `activate.sh` → `backup.sh` (no `locations` rows) | Server `~/backups/db-*` | Newest 7 dumps |
+| Database, daily | Cron 02:30 → `backup.sh --daily`: whole DB without `locations` rows | Server `~/backups/db-*` | Newest 7 dumps |
+| `locations`, daily | Same run: rows **received** yesterday (UTC) → `loc-YYYY-MM-DD.sql.gz`. Append-only, so the day files add up to the table | Server `~/backups/loc-*` | 7 days |
+| **Off-site** | Same run: `rclone` to `tracker-crypt:` (encrypted with `BACKUP_PASSPHRASE`). 90 days of `loc-*` ≈ the table size (0.65–3.2 GB, 17.3) before gzip; fits a 15 GB free tier with photos for small teams, check drive usage monthly | Company cloud drive | `db-*` 7 days, `loc-*` 90 days (= `tracker.retention_days`), photos + selfies mirrored, changed/deleted files 30 days |
+| `.env` values, keystore, passwords, rclone crypt passwords | Password manager (`.env` is rebuilt from GitHub on every deploy) | — | — |
+| Host's own backups (JetBackup etc.) | Turn on if offered | Host | Extra safety. Can replace rclone **only** if the host confirms retention (≥ 7 days, DB + files) in writing |
 
 ### `backend/deploy/backup.sh`
 
 ```bash
 #!/usr/bin/env bash
-# Usage: backup.sh [base]   Dumps the DB to ~/backups, prints the file path. Keeps 14 days.
-# Credentials come from shared/.my.cnf (written by the deploy), never the command line.
+# Usage: backup.sh [base] [--daily]   Prints the dump path. Credentials from shared/.my.cnf, never the command line.
+#   always:  ~/backups/db-<time>.sql.gz = whole DB except `locations` rows (its table structure is included)
+#   --daily: + loc-<yesterday UTC>.sql.gz, + encrypted off-site copy (rclone), + healthchecks.io ping
 set -euo pipefail
-BASE=${1:-$HOME/tracker}
+BASE=${1:-$HOME/tracker}; DAILY=${2:-}
 OUT=$HOME/backups; mkdir -p "$OUT"; chmod 700 "$OUT"
-DB=$(grep '^DB_DATABASE=' "$BASE/shared/.env" | cut -d= -f2 | tr -d "'\"")
+R=${RCLONE:-$HOME/bin/rclone}
+env_get() { grep "^$1=" "$BASE/shared/.env" | cut -d= -f2- | tr -d "'\""; }
+DB=$(env_get DB_DATABASE); HC=$(env_get HC_BACKUP_URL || true)
+dump() { mysqldump --defaults-file="$BASE/shared/.my.cnf" --single-transaction --quick --no-tablespaces "$@"; }
+fail() { [[ -n $DAILY && -n $HC ]] && curl -fsS -m 10 "$HC/fail" >/dev/null; echo "Backup FAILED: $1" >&2; exit 1; }
+
 F="$OUT/db-$(date +%F-%H%M%S).sql.gz"
-mysqldump --defaults-file="$BASE/shared/.my.cnf" --single-transaction --quick --no-tablespaces "$DB" | gzip > "$F" \
-  || { rm -f "$F"; echo "Backup FAILED" >&2; exit 1; }
-find "$OUT" -name 'db-*.sql.gz' -mtime +14 -delete
+{ dump --ignore-table="$DB.locations" "$DB" &&
+  dump --no-data --skip-add-drop-table "$DB" locations | sed 's/^CREATE TABLE /CREATE TABLE IF NOT EXISTS /'
+} | gzip > "$F" || { rm -f "$F"; fail dump; }
+
+if [[ $DAILY == --daily ]]; then
+  D=$(date -u -d yesterday +%F); L="$OUT/loc-$D.sql.gz"
+  dump --no-create-info --insert-ignore --where="received_at >= '$D' AND received_at < '$D' + INTERVAL 1 DAY" "$DB" locations \
+    | gzip > "$L" || { rm -f "$L"; fail locations; }
+  if [[ -x $R ]]; then
+    $R copy "$OUT" tracker-crypt:db --include 'db-*' --include 'loc-*' || fail rclone
+    $R delete tracker-crypt:db --min-age 8d --include 'db-*' || fail rclone
+    $R delete tracker-crypt:db --min-age 91d --include 'loc-*' || fail rclone
+    $R sync "$BASE/shared/storage/app" tracker-crypt:storage --backup-dir "tracker-crypt:storage-old/$(date +%F)" || fail rclone
+    $R delete tracker-crypt:storage-old --min-age 30d --rmdirs || fail rclone
+  else
+    echo "WARNING: no rclone at $R, no off-site copy" >&2
+  fi
+fi
+
+ls -1t "$OUT"/db-*.sql.gz | tail -n +8 | xargs -r rm -f       # newest 7 dumps
+find "$OUT" -name 'loc-*.sql.gz' -mtime +7 -delete
+[[ -n $DAILY && -n $HC ]] && curl -fsS -m 10 --retry 3 "$HC" >/dev/null || true
 echo "$F"
 ```
 
-### `.github/workflows/backup.yml`
+> `ponytail:` dumps are by received day, not by id; a point that arrives during the 00:00 UTC boundary second could land in both files (`--insert-ignore` makes that harmless). Rows deleted by retention stay in older `loc-*` files until those age out (90 days).
 
-```yaml
-name: Backup
+### Off-site copy (once)
 
-on:
-  schedule:
-    - cron: '0 22 * * *'             # 03:30 IST
-  workflow_dispatch:
+1. rclone without root, over SSH: `cd ~ && curl -O https://downloads.rclone.org/rclone-current-linux-amd64.zip && unzip -j rclone-current-linux-amd64.zip '*/rclone' -d ~/bin && rm rclone-current-linux-amd64.zip && ~/bin/rclone version`
+2. On your PC (has a browser): install rclone, run `rclone authorize "drive"`, log in with the **company** account, copy the token it prints.
+3. On the server: `~/bin/rclone config` → new remote `gdrive` (type `drive`, scope `drive.file`, *auto config* = **n**, paste the token) → new remote `tracker-crypt` (type `crypt`, remote `gdrive:tracker-backup`, filename encryption `standard`, password = `BACKUP_PASSPHRASE` (generate 32+ chars), password2 = a second generated value). Both passwords → password manager: without them the off-site copy is unreadable.
+4. `chmod 600 ~/.config/rclone/rclone.conf`, then `bash ~/tracker/current/deploy/backup.sh ~/tracker --daily` and `~/bin/rclone ls tracker-crypt:` shows the files.
 
-permissions:
-  contents: read
-
-env:
-  BASE: ${{ vars.DEPLOY_PATH }}
-
-jobs:
-  backup:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: SSH config
-        env:
-          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          KNOWN: ${{ secrets.SSH_KNOWN_HOSTS }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
-          printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
-          printf 'Host prod\n  HostName %s\n  Port %s\n  User %s\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  ServerAliveInterval 30\n' \
-            "${{ vars.SSH_HOST }}" "${{ vars.SSH_PORT }}" "${{ vars.SSH_USER }}" > ~/.ssh/config
-          ssh prod true
-
-      - name: Dump, download, encrypt
-        env:
-          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
-        run: |
-          [[ ${#PASS} -ge 20 ]] || { echo "::error::BACKUP_PASSPHRASE missing or short"; exit 1; }
-          F=$(ssh prod "bash '$BASE/current/deploy/backup.sh' '$BASE'" | tail -n1)
-          N="$(basename "$F").gpg"
-          ssh prod "cat '$F'" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
-            --symmetric --cipher-algo AES256 -o "$N" 3<<<"$PASS"
-          test -s "$N"
-          echo "NAME=$N" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.NAME }}
-          path: ${{ env.NAME }}
-          retention-days: 7
-          compression-level: 0        # already gzipped + encrypted
-```
-
-A failed scheduled run emails whoever last changed `backup.yml`: that's the backup alarm. Keep GitHub notification emails on.
-
-> `ponytail:` GitHub Free gives 500 MB artifact storage for private repos. 7 copies fit while a dump is < ~60 MB gzipped (check the size in the run). Above that: `retention-days: 3`, or push the encrypted file to Google Drive with `rclone` instead.
+OneDrive works the same (`rclone authorize "onedrive"`, type `onedrive`).
 
 ### Restore
 
@@ -805,29 +879,56 @@ A failed scheduled run emails whoever last changed `backup.yml`: that's the back
 
 ```bash
 #!/usr/bin/env bash
-# Usage: restore.sh <dump.sql.gz>   REPLACES the whole live database. Takes a safety backup first.
+# Usage: restore.sh <db-dump.sql.gz> [loc-*.sql.gz ...]   REPLACES every table except `locations`. Takes a safety backup first.
+# `locations` is append-only and kept as is; on an empty server pass the loc-* day files to refill it.
 set -euo pipefail
 BASE=${BASE:-$HOME/tracker}; PHP=${PHP:-php}
-FILE=${1:?dump file}
-[[ -s $FILE ]] || { echo "No file $FILE"; exit 1; }
-gzip -t "$FILE" || { echo "$FILE is damaged"; exit 1; }
+FILE=${1:?dump file}; shift
+for f in "$FILE" "$@"; do gzip -t "$f" || { echo "$f is missing or damaged"; exit 1; }; done
 read -rp "Replace the LIVE database with $(basename "$FILE")? Type RESTORE: " ok
 [[ $ok == RESTORE ]] || { echo "Cancelled"; exit 1; }
 DB=$(grep '^DB_DATABASE=' "$BASE/shared/.env" | cut -d= -f2 | tr -d "'\"")
+my() { mysql --defaults-file="$BASE/shared/.my.cnf" "$@"; }
 echo "Safety copy: $(bash "$BASE/current/deploy/backup.sh" "$BASE")"
 $PHP "$BASE/current/artisan" down --retry=60
 trap '$PHP "$BASE/current/artisan" up' EXIT
-$PHP "$BASE/current/artisan" db:wipe --force      # drops tables a newer release added
-gunzip < "$FILE" | mysql --defaults-file="$BASE/shared/.my.cnf" "$DB"
-echo "Restored $(basename "$FILE")"
+drop=$(my -N -e "SET SESSION group_concat_max_len=65535; SELECT GROUP_CONCAT(CONCAT(CHAR(96),table_name,CHAR(96)))
+  FROM information_schema.tables WHERE table_schema='$DB' AND table_name<>'locations'")
+[[ $drop == NULL ]] || my "$DB" -e "SET FOREIGN_KEY_CHECKS=0; DROP TABLE $drop"     # also tables a newer release added
+gunzip -c "$FILE" "$@" | my "$DB"
+echo "Restored $(basename "$FILE") $*"
 ```
 
 | Restore from | Steps |
 |---|---|
-| Server copy (deploy went bad) | 1. Roll back the code (17.9). 2. `ls -t ~/backups` → the dump from just **before** the bad deploy (the deploy log prints its name). 3. `PHP=/opt/cpanel/ea-php83/root/usr/bin/php bash ~/tracker/current/deploy/restore.sh ~/backups/db-….sql.gz` |
-| Off-site copy (server lost / hacked) | 1. *Actions* → *Backup* → newest run → download the artifact, unzip. 2. `gpg -d db-….sql.gz.gpg > db.sql.gz` (asks for `BACKUP_PASSPHRASE`). 3. New server: 17.6 steps 2–6, then `scp -P PORT db.sql.gz cpuser@host:backups/` and run `restore.sh` as above. 4. Copy photos back: `rsync -az ~/tracker-backup/storage/ cpuser@host:tracker/shared/storage/app/` |
+| Server copy (deploy went bad) | 1. Roll back the code (17.9). 2. `ls -t ~/backups` → the dump from just **before** the bad deploy (the deploy log prints its name; no migrations = no pre-deploy dump, use last night's). 3. `PHP=/opt/cpanel/ea-php83/root/usr/bin/php bash ~/tracker/current/deploy/restore.sh ~/backups/db-….sql.gz` (`locations` stays untouched) |
+| Off-site copy (server lost / hacked) | 1. New server: 17.6 steps 2–6, rclone as in *Off-site copy* with the **same two passwords**. 2. `~/bin/rclone copy tracker-crypt:db ~/restore/` (decrypted on the fly). 3. `restore.sh ~/restore/db-<newest>.sql.gz ~/restore/loc-*.sql.gz`. 4. Photos + selfies: `~/bin/rclone copy tracker-crypt:storage ~/tracker/shared/storage/app/` |
 
-**Test a restore once** before go-live, and after any big change, into a local database: `gpg -d db-….sql.gz.gpg | gunzip | mysql tracker_restore_test`, then open a few tables. A backup that was never restored is a guess.
+**Test a restore once** before go-live, and after any big change, into a local database (same rclone remote on your PC): `rclone copy tracker-crypt:db ./r && gunzip -c r/db-<newest>.sql.gz r/loc-*.sql.gz | mysql tracker_restore_test`, then open a few tables. A backup that was never restored is a guess.
+
+### Monitoring (free, no card)
+
+| Watches | Tool | Setup |
+|---|---|---|
+| Scheduler stopped (cron gone, PHP error) | healthchecks.io `summarize` check (17.2 #17) | `config/services.php`: `'healthchecks' => ['summarize' => env('HC_SUMMARIZE_URL')]`. On the Step 6 schedule line: `Schedule::command('tracker:summarize')->everyFiveMinutes()->withoutOverlapping(10)->thenPingIf(filled(config('services.healthchecks.summarize')), (string) config('services.healthchecks.summarize'));` |
+| Nightly backup missing / failed | healthchecks.io `backup` check | Done by `backup.sh --daily` (`HC_BACKUP_URL`, `/fail` on error) |
+| Site / API down, certificate broken | UptimeRobot (17.2 #18) | Monitor `https://api.<domain>/ping`, keyword `"ok":true` |
+| Server errors | Laravel log → email | `config/logging.php` channel below; `LOG_STACK=daily,critical_mail` is set by the deploy when `LOG_MAIL_TO` is filled |
+| App crashes | Firebase Crashlytics (17.2 #19) | **Optional**, not required for v1 |
+
+```php
+// config/logging.php → 'channels'
+'critical_mail' => [
+    'driver' => 'monolog',
+    'level' => 'critical',
+    'handler' => Monolog\Handler\NativeMailerHandler::class,
+    'with' => ['to' => env('LOG_MAIL_TO', ''), 'subject' => 'Tracker: critical error', 'from' => env('MAIL_FROM_ADDRESS', 'noreply@localhost')],
+],
+```
+
+Laravel logs uncaught exceptions as `error`; to get mails for database outages add `$exceptions->level(PDOException::class, Psr\Log\LogLevel::CRITICAL);` in `bootstrap/app.php` → `withExceptions`.
+
+> `ponytail:` `NativeMailerHandler` uses PHP `mail()` (the host's sendmail), not SMTP. If those mails land in spam or errors need grouping, switch to Sentry's free plan (`sentry/sentry-laravel`, no card).
 
 ---
 
@@ -837,21 +938,22 @@ echo "Restored $(basename "$FILE")"
 - [ ] Document roots point to `current/public` only (smoke test `.env` → 404)
 - [ ] Actions SSH key used only for deploy, server fingerprint pinned in `SSH_KNOWN_HOSTS`; your own SSH uses a separate key
 - [ ] All credentials in GitHub **Secrets** (not Variables); every value also in the password manager
-- [ ] `APP_KEY` and `BACKUP_PASSPHRASE` stored in the password manager (losing them = lost 2FA / unreadable backups)
+- [ ] `APP_KEY`, `BACKUP_PASSPHRASE` and rclone password2 stored in the password manager (losing them = lost 2FA / unreadable backups); `rclone.conf` is `chmod 600`
 - [ ] Workflows only run on `v*` tags or by hand; repo collaborators with write access reviewed (they can deploy)
 - [ ] If the Google key is used: restricted by referrer + API, quota cap, budget alert
 - [ ] Super Admin and all staff use 2FA (Step 7)
 - [ ] HTTPS forced on all three domains
-- [ ] Nightly *Backup* runs green and one restore tested
+- [ ] healthchecks.io `backup` check green and one restore tested
 - [ ] Keystore backed up in two places
 
 ---
 
 ## 17.12 Done when
 
+- [ ] Skeleton deploy done right after Step 4 (see *When* at the top)
 - [ ] Gate A: 17.4 checklist ticked; GitHub Variables + Secrets filled (17.5)
-- [ ] Gate B: CI tests green; `tracker:preflight` passes on the server
+- [ ] Gate B: CI tests green on MariaDB; `tracker:preflight` passes on the server
 - [ ] Gate C: *Deploy* run green (smoke script passes) + manual checks pass; test data removed
-- [ ] Release APK installed on staff phones and talking to `https://api.<domain>/`
+- [ ] Signed APK at `APK_URL`, installed on staff phones and talking to `https://api.<domain>/`; developer verification checked (17.8)
 - [ ] Rollback tried once: deploy the previous tag by hand, then the current one again
-- [ ] `deploy.yml`, `backup.yml`, `backend/deploy/*.sh`, `scripts/smoke.sh` committed; nightly *Backup* green; restore tested
+- [ ] `deploy.yml`, `backend/deploy/*.sh`, `scripts/smoke.sh` committed; healthchecks.io `summarize` + `backup` and UptimeRobot green; restore tested

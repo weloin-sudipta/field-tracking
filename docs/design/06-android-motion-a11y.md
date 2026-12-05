@@ -1,16 +1,18 @@
 # 6 — Native Android Implementation, Motion, Accessibility
 
+**v1 scope:** employee app only (Compose, **no map**). Sections marked **Not in v1** were written for the archived native manager app (admin is PWA, PLAN §10) and are kept for reference only.
+
 ## 1. Stack
 
 | Concern | Choice |
 |---|---|
 | Language / UI | Kotlin, **Jetpack Compose**, **Material 3** (`androidx.compose.material3`) |
-| Adaptive layout | `material3-adaptive` (`NavigationSuiteScaffold`, `ListDetailPaneScaffold`), `WindowSizeClass` |
-| Map | Google Maps SDK + **`maps-compose`** (+ `maps-compose-utils` for clustering) |
+| Adaptive layout | **Not in v1** — phone single column only (was `NavigationSuiteScaffold`, `ListDetailPaneScaffold`) |
+| Map | **Not in v1** — the app has no map |
 | Icons | Material Symbols **Rounded** (vector drawables, weight 400, fill 0/1) |
 | Fonts | Manrope + Inter static TTFs in `res/font` |
 | Images | Coil (avatars, selfies) |
-| Min SDK | 26; blur features gated on 31+ |
+| Min SDK | 26 |
 
 Dynamic colour **off**: `MaterialTheme(colorScheme = trackerLightColors / trackerDarkColors)` from tokens (07-rules-tokens §3).
 
@@ -22,7 +24,7 @@ Dynamic colour **off**: `MaterialTheme(colorScheme = trackerLightColors / tracke
 @Composable
 fun TrackerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
     val colors = if (darkTheme) TrackerDarkColors else TrackerLightColors
-    val ext = if (darkTheme) TrackerDarkExtended else TrackerLightExtended   // status, identity, glass, map
+    val ext = if (darkTheme) TrackerDarkExtended else TrackerLightExtended   // status, identity
     CompositionLocalProvider(LocalTrackerColors provides ext) {
         MaterialTheme(
             colorScheme = colors,
@@ -34,7 +36,7 @@ fun TrackerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composabl
 }
 ```
 
-- M3 roles cover brand/neutral/error. **Status, identity, glass, map overlay** colours live in `LocalTrackerColors` (M3 has no slots for them).
+- M3 roles cover brand/neutral/error. **Status and identity** colours live in `LocalTrackerColors` (M3 has no slots for them).
 - Components read only tokens — no HEX literals in feature code (lint check: forbid `Color(0x` outside `theme/`).
 
 ---
@@ -44,10 +46,10 @@ fun TrackerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composabl
 | Rule | Implementation |
 |---|---|
 | Edge-to-edge on all versions | `enableEdgeToEdge()` in `MainActivity.onCreate` |
-| Map draws behind bars | `GoogleMap(modifier = Modifier.fillMaxSize())` with no inset padding |
+| *(Not in v1)* Map draws behind bars | `GoogleMap(modifier = Modifier.fillMaxSize())` with no inset padding |
 | Overlays respect insets | `Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(Top + Horizontal))` on the top controls; sheet adds `navigationBars` padding |
-| Map padding | `GoogleMap(contentPadding = PaddingValues(top = topOverlayHeight, bottom = sheetPeek + navBar))` — keeps logo and camera centre visible |
-| Status bar icons | Follow theme; on map screen follow map style theme (`WindowCompat.getInsetsController(...).isAppearanceLightStatusBars`) |
+| *(Not in v1)* Map padding | `GoogleMap(contentPadding = PaddingValues(top = topOverlayHeight, bottom = sheetPeek + navBar))` — keeps logo and camera centre visible |
+| Status bar icons | Follow theme (`WindowCompat.getInsetsController(...).isAppearanceLightStatusBars`) |
 | Display cutouts | `safeDrawing` includes cutout; never place controls under a cutout |
 | Keyboard | `imePadding()` on forms and expanded search |
 
@@ -56,7 +58,7 @@ fun TrackerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composabl
 ## 4. Back navigation
 
 - **Predictive back** enabled (`android:enableOnBackInvokedCallback="true"`); Compose Navigation + M3 sheets support it.
-- Back order on map: close modal sheet → collapse standard sheet one detent → deselect employee → leave tab (to Live) → exit.
+- Back order: close sheet/dialog → previous visit step → pop screen → exit. No custom predictive-back animations (**Not in v1**); system default only.
 - Never intercept back to show "Press again to exit".
 
 ---
@@ -67,9 +69,9 @@ fun TrackerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composabl
 |---|---|
 | Minimum target | 48 × 48 dp (M3 `minimumInteractiveComponentSize`) |
 | Spacing between targets | ≥ 8 dp |
-| Map markers | Tap area 48 dp even for 14 dp dots (Maps SDK hit area = bitmap; render dot markers on a transparent 48 dp canvas) |
-| Gestures | Pinch zoom, two-finger rotate, two-finger tilt (max 45°), double-tap zoom — all Google Maps defaults. Every gesture-only action has a button alternative (zoom buttons setting, compass reset). |
-| Swipe actions | Only "mark read" on Alerts; always also available via overflow menu |
+| *(Not in v1)* Map markers | Tap area 48 dp even for 14 dp dots (Maps SDK hit area = bitmap; render dot markers on a transparent 48 dp canvas) |
+| *(Not in v1)* Gestures | Pinch zoom, two-finger rotate, two-finger tilt (max 45°), double-tap zoom — all Google Maps defaults. Every gesture-only action has a button alternative (zoom buttons setting, compass reset). |
+| Swipe actions | None in v1 |
 
 ---
 
@@ -85,12 +87,12 @@ fun TrackerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composabl
 | Content descriptions | All icon buttons, markers, avatars-standalone, images |
 | Merged semantics | List rows, bento tiles, status badges read as one sentence (`Modifier.semantics(mergeDescendants = true)`) |
 | Headings | Screen titles and section headers marked `heading()` for TalkBack heading navigation |
-| Live regions | Snackbars and the freshness pill (polite); not markers (too chatty) |
-| Focus order | Top → bottom, left → right; on map: search → chips → controls → sheet |
-| Reduced motion | If `ANIMATOR_DURATION_SCALE == 0` or `TRANSITION_ANIMATION_SCALE == 0`: no marker gliding (jump), no shimmer, no camera flights (instant move) |
+| Live regions | Snackbars and offline/problem banners (polite) |
+| Focus order | Top → bottom, left → right |
+| Reduced motion | Material defaults follow the system animation scale; no extra handling in v1 |
 | Time limits | None; snackbars with actions stay until dismissed when TalkBack is on |
 
-### 6.2 Map and TalkBack
+### 6.2 Map and TalkBack — Not in v1 (no app map)
 
 The map canvas is hard to use with a screen reader, so:
 - Every map screen has an **accessible list equivalent**: Live → sheet list of employees with the same status/freshness; Route history → timeline.
@@ -99,7 +101,9 @@ The map canvas is hard to use with a screen reader, so:
 
 ---
 
-## 7. Adaptive layouts
+## 7. Adaptive layouts — Not in v1
+
+Phone portrait single column only; archived manager-app spec below.
 
 | Window | Live | Team | Details | Route history |
 |---|---|---|---|---|
@@ -113,7 +117,9 @@ The map canvas is hard to use with a screen reader, so:
 
 ---
 
-## 8. Map rendering and overlay performance
+## 8. Map rendering and overlay performance — Not in v1
+
+The app has no map. Admin map performance is in 03-map / Step 14.
 
 | Topic | Rule |
 |---|---|
@@ -131,6 +137,8 @@ The map canvas is hard to use with a screen reader, so:
 
 ## 9. Motion
 
+**v1: standard Material 3 Compose defaults only** (navigation, sheets, dialogs, ripples, progress indicators). No custom durations, easings or animations. §9.2–9.3 are **Not in v1**.
+
 ### 9.1 Principles
 
 1. Motion explains **what changed** (moved, opened, selected) — never decoration.
@@ -138,7 +146,7 @@ The map canvas is hard to use with a screen reader, so:
 3. Never animate data into a misleading state (no gliding across a data gap).
 4. Respect reduced motion (§6.1).
 
-### 9.2 Tokens (Material 3)
+### 9.2 Tokens (Material 3) — Not in v1
 
 | Token | Value | Use |
 |---|---|---|
@@ -153,7 +161,7 @@ The map canvas is hard to use with a screen reader, so:
 | `easingEmphasizedAccelerate` | cubic-bezier(0.3, 0.0, 0.8, 0.15) | Exiting elements |
 | `easingLinear` | linear | Marker glide, progress, playback |
 
-### 9.3 Specific animations
+### 9.3 Specific animations — Not in v1
 
 | Animation | Spec |
 |---|---|
@@ -175,10 +183,7 @@ The map canvas is hard to use with a screen reader, so:
 
 - [ ] `TrackerTheme` with light/dark `ColorScheme`, `Typography`, `Shapes`, `LocalTrackerColors`
 - [ ] Fonts bundled; `tnum` applied to all `stat*` styles (`fontFeatureSettings = "tnum"`)
-- [ ] `enableEdgeToEdge()`, predictive back enabled
-- [ ] `NavigationSuiteScaffold` with 5 destinations
-- [ ] Map styles (light/dark JSON), marker bitmap cache, clustering
-- [ ] Freshness thresholds read from server config
-- [ ] Reduced-motion check wrapper (`LocalReducedMotion`)
-- [ ] Screenshot tests: light/dark × font scale 1.0/2.0 × compact/expanded for each screen
+- [ ] `enableEdgeToEdge()`, predictive back enabled (system default)
+- [ ] Font scale 200% checked manually on each screen
+- *Not in v1:* `NavigationSuiteScaffold`, map styles/marker cache/clustering, `LocalReducedMotion` wrapper, screenshot-test matrix
 - [ ] TalkBack pass on every screen; Accessibility Scanner clean
