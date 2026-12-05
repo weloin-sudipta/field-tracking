@@ -108,8 +108,6 @@ If the employee stays within a **75m radius for at least 5 minutes**, that count
 - App killed (no points received for N minutes)
 
 ### Extras
-- Travel allowance (TA/DA) auto-calculated from distance × rate per km
-- Expense claims with bill photo
 - Leave requests
 - Tasks pushed from admin
 - Report export to Excel / PDF
@@ -183,7 +181,7 @@ GET  /api/tasks
 | 1 | Login, attendance, foreground tracking, Room buffer, batch upload, admin map with path, total distance | 3–4 weeks |
 | 2 | Stop detection, daily summary, route playback, activity stats | 2 weeks |
 | 3 | Customers, visits, sales reports, photos | 2–3 weeks |
-| 4 | Alerts, FCM, TA/DA, Excel/PDF export | 2 weeks |
+| 4 | Alerts, FCM, Excel/PDF export | 2 weeks |
 | 5 | Hardening: manufacturer-specific fixes, Play Store submission | 1–2 weeks |
 
 ### Deferred
@@ -248,7 +246,7 @@ Why together: website enquiry → lead → assigned to field employee → tracke
 - **Employee Android app**: employees only. Contains tracking, attendance, visits, reports.
 - **Admin**: responsive web panel at `admin.example.com`, installable on phones as a **PWA** (add to home screen).
 - No admin login inside the employee app: admins don't need background location, the Play Store location declaration stays simple, and admin features ship without app updates.
-- Separate native admin app: only if the PWA proves insufficient.
+- **Decided: PWA only**, no native admin/manager app. Setup: `docs/implementation/13-admin-pwa.md`.
 
 ### Project layout
 

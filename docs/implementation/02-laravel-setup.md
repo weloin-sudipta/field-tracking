@@ -204,13 +204,13 @@ Open `http://admin.tracker.test:8000` in the browser and log in with the Filamen
 
 ---
 
-## 2.9 Production notes (detailed in deployment step)
+## 2.9 Production notes (detailed in Step 17)
 
-- Upload project to `~/tracker/backend` (outside `public_html`).
-- Point **all three** domains' document root to `~/tracker/backend/public`. If the root domain's docroot is locked to `public_html`, replace `public_html` with a symlink to `backend/public`.
-- Production `.env`: `APP_ENV=production`, `APP_DEBUG=false`, real domains, `php artisan key:generate`.
-- Cron (every minute): `php ~/tracker/backend/artisan schedule:run >> /dev/null 2>&1`
-- After each deploy: `composer install --no-dev -o && php artisan migrate --force && php artisan optimize`.
+- GitHub Actions deploys each `v*` tag to `~/tracker/releases/<tag>`; the live one is the symlink `~/tracker/current` (outside `public_html`).
+- Point **all three** domains' document root to `~/tracker/current/public`. If the root domain's docroot is locked to `public_html`, replace `public_html` with a symlink to `current/public`.
+- Production `.env` is generated from GitHub repository Variables + Secrets on every deploy (`APP_ENV=production`, `APP_DEBUG=false`, real domains, fixed `APP_KEY`).
+- Cron (every minute): `cd ~/tracker/current && php artisan schedule:run >> /dev/null 2>&1`
+- Each deploy (automatic): backup → `migrate --force` → `optimize` → symlink switch → smoke test, auto switch-back on failure.
 
 ---
 

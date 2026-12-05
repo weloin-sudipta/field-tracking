@@ -1985,7 +1985,7 @@ Change "between Start duty and End duty" to "between check-in and check-out (at 
 | Multiple offices / branches, per-employee office | `offices` table + `employees.office_id` |
 | Face present check | ML Kit face detection on the phone before accepting the selfie |
 | "Not checked in by duty start + 30 min" alert, late alert | Alerts step |
-| Attendance export (monthly sheet) | Reports step |
+| Attendance export (monthly sheet) | Step 15 |
 | Overnight shifts | Duty crossing midnight |
 
 ---

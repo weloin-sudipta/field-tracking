@@ -358,7 +358,7 @@ Run it twice → second response has `"stored":0`.
 
 - **Android side** (Room table, WorkManager upload worker, chunking, response handling): Android tracking step.
 - **Distance, stops, daily summary** from these points: Step 6 (cron).
-- **Admin live map** reads `employees.last_*` and colors status by `last_seen_at` age: Admin map step.
+- **Admin live map** reads `employees.last_*` and colors status by `last_seen_at` age: Step 14.
 - **Duty hours** are enforced in the app (tracking service runs only on duty). Server accepts all valid points, so overtime is still recorded.
 
 ---

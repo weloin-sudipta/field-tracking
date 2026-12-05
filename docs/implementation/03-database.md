@@ -337,7 +337,7 @@ return new class extends Migration
 php artisan migrate
 ```
 
-> **Deferred tables** (added in their own steps): tasks / beat plans, expenses (TA/DA claims), leave requests. Staff roles and permissions: Step 7.
+> **Deferred tables** (added in their own steps): tasks / beat plans, leave requests. Staff roles and permissions: Step 7.
 
 ---
 

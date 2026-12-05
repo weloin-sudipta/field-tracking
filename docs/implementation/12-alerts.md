@@ -34,7 +34,7 @@ Tell managers when something is wrong with a field employee, fast enough to act:
 
 Two kinds of alert:
 - **Event** (fake GPS, late, far visit): something happened once. Max one per type per employee per hour (once a day for late / clock / not checked in).
-- **State** (GPS off, offline, long stop…): a condition that lasts. Raised once, stays **Active** while true, gets `resolved_at` when it clears. A new episode after that is a new alert. The live map (next step) shows active state alerts as the red badge.
+- **State** (GPS off, offline, long stop…): a condition that lasts. Raised once, stays **Active** while true, gets `resolved_at` when it clears. A new episode after that is a new alert. The live map (Step 14) shows active state alerts as the red badge.
 
 ---
 

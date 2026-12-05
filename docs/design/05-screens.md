@@ -301,7 +301,7 @@ Shown inside Employee details (per employee, per day) and as a full screen from 
 | Aspect | Spec |
 |---|---|
 | Layout | List of report types (cards) → report screen with date range + filters → preview → Export |
-| Report types | Distance & TA/DA, Attendance, Visits, Sales, Stops |
+| Report types | Distance, Attendance, Visits, Sales, Stops |
 | Report screen | Date range selector (chips: This week / Last week / This month / Custom) · employee multi-select chip · bento header (totals, 3–4 tiles) · table preview (solid, horizontally scrollable, sticky first column, `bodyMedium` `tnum`, 48 dp rows, zebra off, dividers `outlineVariant`) |
 | Export | Primary button "Export" → modal sheet: Excel / PDF → downloads via server (Step: reports) → system share sheet / open file; progress in button |
 | Empty | "No data for this range" + suggestion to widen range |
